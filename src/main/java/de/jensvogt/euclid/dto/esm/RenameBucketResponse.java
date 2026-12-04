@@ -10,8 +10,27 @@ package de.jensvogt.euclid.dto.esm;
  * @param ern           the bucket's new ERN (Entity Resource Name)
  * @param objects       the number of objects repointed at the new ERN
  * @param subscriptions the number of subscriptions repointed at the new ERN
+ * @param applications  the number of applications whose artifact bucket or resource list named the
+ *                      bucket, repointed; 0 from a server that does not report it
+ * @param grants        the number of grants whose resources named the bucket or objects in it,
+ *                      repointed; 0 from a server that does not report it
+ * @param routes        the number of API gateway upload routes that wrote into the bucket,
+ *                      repointed; 0 from a server that does not report it
  */
-public record RenameBucketResponse(String name, String ern, long objects, long subscriptions) {
+public record RenameBucketResponse(String name, String ern, long objects, long subscriptions, long applications,
+                                   long grants, long routes) {
+
+    /**
+     * Creates a response without the application, grant and route counts, which read as 0.
+     *
+     * @param name          see the record component of the same name
+     * @param ern           see the record component of the same name
+     * @param objects       see the record component of the same name
+     * @param subscriptions see the record component of the same name
+     */
+    public RenameBucketResponse(String name, String ern, long objects, long subscriptions) {
+        this(name, ern, objects, subscriptions, 0, 0, 0);
+    }
 
     /**
      * Creates a new instance of the Builder for constructing a RenameBucketResponse object.
@@ -52,6 +71,21 @@ public record RenameBucketResponse(String name, String ern, long objects, long s
          * The number of subscriptions repointed at the new ERN.
          */
         private long subscriptions;
+
+        /**
+         * The number of applications repointed at the new ERN.
+         */
+        private long applications;
+
+        /**
+         * The number of grants repointed at the new ERN.
+         */
+        private long grants;
+
+        /**
+         * The number of API gateway upload routes repointed at the new ERN.
+         */
+        private long routes;
 
         /**
          * Sets the bucket's new name.
@@ -98,12 +132,45 @@ public record RenameBucketResponse(String name, String ern, long objects, long s
         }
 
         /**
+         * Sets the number of applications repointed at the new ERN.
+         *
+         * @param applications the number of repointed applications
+         * @return the builder instance
+         */
+        public Builder applications(long applications) {
+            this.applications = applications;
+            return this;
+        }
+
+        /**
+         * Sets the number of grants repointed at the new ERN.
+         *
+         * @param grants the number of repointed grants
+         * @return the builder instance
+         */
+        public Builder grants(long grants) {
+            this.grants = grants;
+            return this;
+        }
+
+        /**
+         * Sets the number of API gateway upload routes repointed at the new ERN.
+         *
+         * @param routes the number of repointed routes
+         * @return the builder instance
+         */
+        public Builder routes(long routes) {
+            this.routes = routes;
+            return this;
+        }
+
+        /**
          * Builds and returns a new instance of RenameBucketResponse using the properties set on the Builder.
          *
          * @return a new RenameBucketResponse instance.
          */
         public RenameBucketResponse build() {
-            return new RenameBucketResponse(name, ern, objects, subscriptions);
+            return new RenameBucketResponse(name, ern, objects, subscriptions, applications, grants, routes);
         }
     }
 }
