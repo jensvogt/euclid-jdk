@@ -236,6 +236,52 @@ class EuclidEkmTest {
     }
 
     @Test
+    void existsKeyIsTrueWhenGetKeyAnswers() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"key\":{\"name\":\"key-1\",\"ern\":\"key-ern\",\"status\":\"REVOKED\"}}");
+        });
+
+        // A revoked key still exists - euclid-cli's exists-key says so, and so does this.
+        assertTrue(newClient().existsKey("key-1"));
+        assertEquals("get-key", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"name\":\"key-1\"");
+    }
+
+    @Test
+    void existsKeyAsksByErnWhenGivenOne() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"key\":{\"name\":\"key-1\",\"ern\":\"ern:ekm:eu-central-1:1:dev:key:key-1\"}}");
+        });
+
+        assertTrue(newClient().existsKey("ern:ekm:eu-central-1:1:dev:key:key-1"));
+        assertBodyContains(received.get().body(), "\"ern\":\"ern:ekm:eu-central-1:1:dev:key:key-1\"");
+    }
+
+    @Test
+    void existsKeyIsFalseOnlyForNotFound() throws Exception {
+        server = startServer(exchange -> sendResponse(exchange, 404, "{\"error\":\"Key not found\"}"));
+
+        assertFalse(newClient().existsKey("missing"));
+    }
+
+    // Anything but 404 means the question could not be answered, which must not read as "absent" -
+    // the same three-way answer euclid-cli's exit codes 0, 1 and 2 give.
+    @Test
+    void existsKeyThrowsWhenTheQuestionCannotBeAnswered() throws Exception {
+        server = startServer(exchange -> sendResponse(exchange, 403, "{\"error\":\"denied\"}"));
+
+        EuclidEkm ekm = newClient();
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class, () -> ekm.existsKey("key-1"));
+
+        assertEquals("get-key", exception.action());
+        assertEquals(403, exception.statusCode());
+    }
+
+    @Test
     void listKeysWithExplicitParameters() throws Exception {
         AtomicReference<SignableRequest> received = new AtomicReference<>();
         server = startServer(exchange -> {
