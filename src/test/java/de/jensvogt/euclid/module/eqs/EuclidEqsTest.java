@@ -18,6 +18,7 @@ import de.jensvogt.euclid.dto.eqs.GetMessageCountResponse;
 import de.jensvogt.euclid.dto.eqs.GetMessageMetadataResponse;
 import de.jensvogt.euclid.dto.eqs.GetQueueErnResponse;
 import de.jensvogt.euclid.dto.eqs.GetQueueMetadataResponse;
+import de.jensvogt.euclid.dto.eqs.ListMessagesRequest;
 import de.jensvogt.euclid.dto.eqs.ListMessagesResponse;
 import de.jensvogt.euclid.dto.eqs.ListQueueRequest;
 import de.jensvogt.euclid.dto.eqs.ListQueueResponse;
@@ -1374,6 +1375,59 @@ class EuclidEqsTest {
 
         assertBodyContains(received.get().body(), "\"matchType\":\"\"");
         assertFalse(response.queues().getFirst().internal());
+    }
+
+    @Test
+    void listMessagesCarriesTheBodyFilter() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"messages\":[" + messageJson("msg-7", "rh-7") + "],\"total\":1}");
+        });
+
+        ListMessagesResponse response = newClient().listMessages(ListMessagesRequest.builder()
+                .queueErn("queue-ern").prefix("FAILED|ERROR").matchType("regex")
+                .pageSize(25).pageIndex(1).sortColumn("modified").sortDirection("desc").build());
+
+        assertEquals("list-messages", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"queueErn\":\"queue-ern\"", "\"prefix\":\"FAILED|ERROR\"",
+                "\"matchType\":\"regex\"", "\"pageSize\":25", "\"pageIndex\":1", "\"sortColumn\":\"modified\"",
+                "\"sortDirection\":\"desc\"");
+        assertEquals(1, response.total());
+        assertEquals("msg-7", response.messages().getFirst().messageId());
+    }
+
+    @Test
+    void listMessagesSendsNoBodyFilterByDefault() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"messages\":[],\"total\":0}");
+        });
+
+        newClient().listMessages("queue-ern", 10, 0, "created", "asc");
+
+        assertBodyContains(received.get().body(), "\"prefix\":\"\"", "\"matchType\":\"\"");
+    }
+
+    @Test
+    void listMessagesRequestKeepsTheUnfilteredConstructor() {
+        ListMessagesRequest request = new ListMessagesRequest("queue-ern", 5, 2, "created", "asc");
+
+        assertEquals("", request.prefix());
+        assertEquals("", request.matchType());
+        assertEquals(5, request.pageSize());
+        assertEquals(2, request.pageIndex());
+    }
+
+    @Test
+    void listMessagesWithFilterFailsOnHttpError() throws Exception {
+        server = startServer(exchange -> sendResponse(exchange, 400, "{\"error\":\"bad regex\"}"));
+
+        EuclidServiceException ex = assertThrows(EuclidServiceException.class, () -> newClient().listMessages(
+                ListMessagesRequest.builder().queueErn("queue-ern").prefix("(").matchType("regex").build()));
+
+        assertEquals(400, ex.statusCode());
     }
 
     @Test
