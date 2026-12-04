@@ -7,6 +7,10 @@ import de.jensvogt.euclid.dto.eam.ChangeEmailRequest;
 import de.jensvogt.euclid.dto.eam.ChangeNamespaceRequest;
 import de.jensvogt.euclid.dto.eam.ChangePasswordRequest;
 import de.jensvogt.euclid.dto.eam.ChangeUserIdRequest;
+import de.jensvogt.euclid.dto.eam.CopyUserGroupRequest;
+import de.jensvogt.euclid.dto.eam.CopyUserGroupResponse;
+import de.jensvogt.euclid.dto.eam.CopyUserRequest;
+import de.jensvogt.euclid.dto.eam.CopyUserResponse;
 import de.jensvogt.euclid.dto.eam.CreateAccessKeyResponse;
 import de.jensvogt.euclid.dto.eam.CreateAccountRequest;
 import de.jensvogt.euclid.dto.eam.CreateNamespaceRequest;
@@ -630,6 +634,65 @@ public record EuclidSession(String token, String userId, String accountId, Strin
     }
 
     /**
+     * Creates a new user who stands where an existing one stands. Administrator only.
+     *
+     * @param userId    the user to copy
+     * @param newUserId the new user's id
+     * @param email     the new user's email address; must not be used by anybody else
+     * @param password  the new user's password
+     * @return the new user, and how many grants and group memberships came along
+     * @throws EuclidServiceException see {@link #copyUser(CopyUserRequest)}
+     * @throws IOException            if an I/O error occurs during the operation
+     * @throws InterruptedException   if the operation is interrupted while waiting for a response
+     * @see #copyUser(CopyUserRequest)
+     */
+    public CopyUserResponse copyUser(String userId, String newUserId, String email, String password)
+            throws IOException, InterruptedException {
+        return copyUser(CopyUserRequest.builder().userId(userId).newUserId(newUserId).email(email).password(password).build());
+    }
+
+    /**
+     * Creates a new user who stands where an existing one stands ({@code copy-user}).
+     * Administrator only.
+     *
+     * <p>Copied: the account and region, whether login is enabled, every role grant the user holds -
+     * same role, namespaces and resources, recorded as granted by this session's user - and
+     * membership of every user group they are in, the administrators group included, so a copy of
+     * an administrator is one.
+     *
+     * <p>Not copied: the user id and password, which are the new user's own; the email, which is
+     * unique across users and so has to be given; the access keys, the federated identity and the
+     * sessions, each of which is a way of being the original rather than standing where they stand.
+     * A user whose login is disabled, such as an application's identity, is copied with login
+     * disabled. If copying the grants or groups fails partway, the new user is removed again rather
+     * than left holding half the rights.
+     *
+     * @param request the user to copy, and the new user's id, password and email
+     * @return the new user as {@link #getUser(String)} would report them, the id copied from, and
+     *         how many grants and group memberships came along
+     * @throws EuclidServiceException if a field is missing or both ids are the same (400), the
+     *                                caller is not an administrator (403), the user does not exist
+     *                                (404), or the new id or the email is already taken, or the user
+     *                                was renamed or deleted concurrently (409)
+     * @throws IOException            if an I/O error occurs during the operation
+     * @throws InterruptedException   if the operation is interrupted while waiting for a response
+     */
+    public CopyUserResponse copyUser(CopyUserRequest request) throws IOException, InterruptedException {
+        String body = OBJECT_MAPPER.writeValueAsString(request);
+        HttpResponse<String> response = new EuclidHttpClient(caCertPath).post(baseUrl + "/", body, "eam", "copy-user",
+                requestHeaders(Map.of("Content-Type", "application/json", "Authorization", "Bearer " + token)));
+
+        if (response.statusCode() / 100 != 2) {
+            throw new EuclidServiceException("eam", "copy-user", response.statusCode(), response.body());
+        }
+
+        JsonNode root = OBJECT_MAPPER.readTree(response.body());
+        return CopyUserResponse.builder().metadata(toMetadata(root.get("metadata"))).user(toUser(root.path("user")))
+                .copiedFrom(textOrNull(root, "copiedFrom")).grants(root.path("grants").asLong(0))
+                .groups(root.path("groups").asLong(0)).build();
+    }
+
+    /**
      * Switches the active namespace for this session: validated by the server against the
      * current account (and the caller's namespace grants, unless an account administrator) and,
      * on success, persisted to the local credentials cache alongside the returned session -
@@ -801,6 +864,61 @@ public record EuclidSession(String token, String userId, String accountId, Strin
         }
 
         return toUserGroup(OBJECT_MAPPER.readTree(response.body()).get("userGroup"));
+    }
+
+    /**
+     * Creates a new user group that is everything an existing one is, under another name.
+     * Administrator only.
+     *
+     * @param nameOrErn the group to copy, by name or by ERN
+     * @param newName   the new group's name
+     * @return the new group, and how many members and grants came along
+     * @throws EuclidServiceException see {@link #copyUserGroup(CopyUserGroupRequest)}
+     * @throws IOException            if an I/O error occurs during the operation
+     * @throws InterruptedException   if the operation is interrupted while waiting for a response
+     * @see #copyUserGroup(CopyUserGroupRequest)
+     */
+    public CopyUserGroupResponse copyUserGroup(String nameOrErn, String newName) throws IOException, InterruptedException {
+        return copyUserGroup(CopyUserGroupRequest.builder().name(nameOrErn).newName(newName).build());
+    }
+
+    /**
+     * Creates a new user group that is everything an existing one is, under another name
+     * ({@code copy-user-group}). Administrator only.
+     *
+     * <p>Copied: the account, region and description; every member; and every role grant the group
+     * holds - same role, namespaces and resources, recorded as granted by this session's user. A
+     * group's rights are its grants, which its members hold through it, so a copy without them would
+     * give its members nothing.
+     *
+     * <p>Not copied: the name and the ERN built from it - and what a name means rather than holds.
+     * Administrator status is membership of the group called "administrator", so a copy of it has
+     * the same members and grants and makes nobody an administrator. The original is not changed. If
+     * copying the grants fails partway, the new group is removed again.
+     *
+     * @param request the group to copy (by name or ERN) and the new group's name
+     * @return the new group as {@link #getUserGroup(String)} would report it, the name copied from,
+     *         and how many members and grants came along
+     * @throws EuclidServiceException if a field is missing, the new name is an ERN or the original's
+     *                                own name (400), the caller is not an administrator (403), the
+     *                                group does not exist (404), or the new name is taken or the
+     *                                group was deleted concurrently (409)
+     * @throws IOException            if an I/O error occurs during the operation
+     * @throws InterruptedException   if the operation is interrupted while waiting for a response
+     */
+    public CopyUserGroupResponse copyUserGroup(CopyUserGroupRequest request) throws IOException, InterruptedException {
+        String body = OBJECT_MAPPER.writeValueAsString(request);
+        HttpResponse<String> response = new EuclidHttpClient(caCertPath).post(baseUrl + "/", body, "eam", "copy-user-group",
+                requestHeaders(Map.of("Content-Type", "application/json", "Authorization", "Bearer " + token)));
+
+        if (response.statusCode() / 100 != 2) {
+            throw new EuclidServiceException("eam", "copy-user-group", response.statusCode(), response.body());
+        }
+
+        JsonNode root = OBJECT_MAPPER.readTree(response.body());
+        return CopyUserGroupResponse.builder().metadata(toMetadata(root.get("metadata")))
+                .userGroup(toUserGroup(root.get("userGroup"))).copiedFrom(textOrNull(root, "copiedFrom"))
+                .members(root.path("members").asLong(0)).grants(root.path("grants").asLong(0)).build();
     }
 
     /**
