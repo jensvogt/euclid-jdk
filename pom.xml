@@ -37,9 +37,9 @@
         <maven.compiler.source>25</maven.compiler.source>
         <maven.compiler.target>25</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <jackson.version>2.22.4</jackson.version>
-        <micrometer.version>1.17.1</micrometer.version>
-        <junit.version>5.10.2</junit.version>
+        <jackson.version>2.23.0</jackson.version>
+        <micrometer.version>1.17.2</micrometer.version>
+        <junit.version>6.1.3</junit.version>
     </properties>
 
     <dependencies>
@@ -48,12 +48,6 @@
             <artifactId>jackson-databind</artifactId>
             <version>${jackson.version}</version>
         </dependency>
-        <!--
-            Optional on purpose: only EuclidMeterRegistry needs it, and an application that pushes
-            its own numbers through EuclidEmo.pushMetrics should not have to carry Micrometer to do
-            it. An application that does use the registry already has Micrometer of its own - every
-            Spring Boot actuator does - and picks the version.
-        -->
         <dependency>
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-core</artifactId>
