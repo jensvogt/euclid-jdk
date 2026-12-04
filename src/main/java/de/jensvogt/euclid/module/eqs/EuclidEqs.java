@@ -477,9 +477,31 @@ public final class EuclidEqs implements TokenRefreshable, SigningSchemeSelectabl
      */
     public ListMessagesResponse listMessages(String queueErn, long pageSize, long pageIndex, String sortColumn,
                                              String sortDirection) throws IOException, InterruptedException {
-        String body = OBJECT_MAPPER.writeValueAsString(
-                ListMessagesRequest.builder().queueErn(queueErn).pageSize(pageSize).pageIndex(pageIndex)
-                        .sortColumn(sortColumn).sortDirection(sortDirection).build());
+        return listMessages(ListMessagesRequest.builder().queueErn(queueErn).pageSize(pageSize).pageIndex(pageIndex)
+                .sortColumn(sortColumn).sortDirection(sortDirection).build());
+    }
+
+    /**
+     * Retrieves a page of a queue's messages described by a complete request - the form that
+     * reaches every option list-messages has, including a filter over the message body.
+     * <p>
+     * Listing does not receive: no message changes its status, visibility or receive count. The
+     * body filter is matched the way {@link ListMessagesRequest#matchType()} says; with
+     * {@code "regex"} the server (MongoDB, PCRE syntax) finds bodies containing a match anywhere
+     * unless anchored with {@code ^} or {@code $} - {@code "FAILED|ERROR"} for either word. Every
+     * message of the queue is looked at to answer, so a filtered listing of a large queue is slow,
+     * and {@code total} in the answer counts the matching messages.
+     * <p>
+     * A match type the server does not know, or a regular expression it cannot compile, is refused
+     * with HTTP 400 rather than quietly treated as a prefix.
+     *
+     * @param request the queue, body filter, page and sort order
+     * @return the messages on the requested page, and how many match in total
+     * @throws IOException          If an I/O error occurs during the operation.
+     * @throws InterruptedException If the operation is interrupted.
+     */
+    public ListMessagesResponse listMessages(ListMessagesRequest request) throws IOException, InterruptedException {
+        String body = OBJECT_MAPPER.writeValueAsString(request);
         HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "eqs", "list-messages",
                 requestHeaders("list-messages", body));
 
