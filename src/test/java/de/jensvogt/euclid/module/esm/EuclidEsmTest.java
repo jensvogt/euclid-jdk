@@ -19,6 +19,8 @@ import de.jensvogt.euclid.dto.esm.model.LifecycleRule;
 import de.jensvogt.euclid.dto.esm.model.ObjectProblem;
 import de.jensvogt.euclid.dto.esm.GetObjectSizeResponse;
 import de.jensvogt.euclid.dto.esm.CompleteUploadResponse;
+import de.jensvogt.euclid.dto.esm.CopyBucketResponse;
+import de.jensvogt.euclid.dto.esm.CopyJobResponse;
 import de.jensvogt.euclid.dto.esm.CreateBucketResponse;
 import de.jensvogt.euclid.dto.esm.DeleteObjectsResponse;
 import de.jensvogt.euclid.dto.esm.DisableEncryptionResponse;
@@ -2015,6 +2017,224 @@ class EuclidEsmTest {
         assertEquals("ern:ekm:k1", response.previousKeyErn());
         assertEquals("esm-inbox", response.previousKeyId());
         assertEquals(17, response.encryptedObjects());
+    }
+
+    @Test
+    void copyBucketSendsTheSourceTheNewNameAndQuietByDefault() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 202, "{\"name\":\"inbox-copy\",\"ern\":\"ern:esm:inbox-copy\","
+                    + "\"jobId\":\"job-7\",\"sourceObjects\":1200,\"sourceSize\":4096}");
+        });
+
+        CopyBucketResponse response = newClient().copyBucket("ern:esm:inbox", "inbox-copy");
+
+        assertEquals("copy-bucket", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"ern\":\"ern:esm:inbox\"", "\"newName\":\"inbox-copy\"",
+                "\"notify\":false");
+        assertEquals("inbox-copy", response.name());
+        assertEquals("ern:esm:inbox-copy", response.ern());
+        assertEquals("job-7", response.jobId());
+        assertEquals(1200, response.sourceObjects());
+        assertEquals(4096, response.sourceSize());
+    }
+
+    @Test
+    void copyBucketSendsNotifyWhenAskedTo() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 202, "{\"name\":\"b\",\"ern\":\"ern:esm:b\",\"jobId\":\"job-8\"}");
+        });
+
+        newClient().copyBucket("inbox", "b", true);
+
+        assertBodyContains(received.get().body(), "\"notify\":true");
+    }
+
+    @Test
+    void copyBucketSurfacesAConflictAsAServiceException() throws Exception {
+        server = startServer(exchange -> sendResponse(exchange, 409, "{\"message\":\"Bucket already exists\"}"));
+
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newClient().copyBucket("ern:esm:inbox", "archive"));
+
+        assertEquals(409, exception.statusCode());
+    }
+
+    @Test
+    void getCopyJobSendsTheJobIdAndParsesTheProgress() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"jobId\":\"job-7\",\"sourceErn\":\"ern:esm:inbox\","
+                    + "\"targetErn\":\"ern:esm:inbox-copy\",\"state\":\"FAILED\",\"copiedObjects\":600,"
+                    + "\"copiedSize\":2048,\"linkedObjects\":590,\"skippedObjects\":3,\"lastKey\":\"m/z.xml\","
+                    + "\"started\":\"2026-12-01T10:00:00Z\",\"modified\":\"2026-12-01T10:05:00Z\","
+                    + "\"finished\":\"2026-12-01T10:05:00Z\",\"error\":\"target bucket deleted\"}");
+        });
+
+        CopyJobResponse job = newClient().getCopyJob("job-7");
+
+        assertEquals("get-copy-job", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"jobId\":\"job-7\"");
+        assertEquals("ern:esm:inbox", job.sourceErn());
+        assertEquals("ern:esm:inbox-copy", job.targetErn());
+        assertEquals("FAILED", job.state());
+        assertFalse(job.isRunning());
+        assertEquals(600, job.copiedObjects());
+        assertEquals(2048, job.copiedSize());
+        assertEquals(590, job.linkedObjects());
+        assertEquals(3, job.skippedObjects());
+        assertEquals("m/z.xml", job.lastKey());
+        assertEquals("2026-12-01T10:05:00Z", job.finished());
+        assertEquals("target bucket deleted", job.error());
+    }
+
+    @Test
+    void getCopyJobLeavesFinishedAndErrorNullWhileRunning() throws Exception {
+        server = startServer(exchange -> sendResponse(exchange, 200,
+                "{\"jobId\":\"job-7\",\"state\":\"RUNNING\",\"copiedObjects\":10}"));
+
+        CopyJobResponse job = newClient().getCopyJob("job-7");
+
+        assertTrue(job.isRunning());
+        assertNull(job.finished());
+        assertNull(job.error());
+    }
+
+    @Test
+    void existsObjectChecksTheBucketThenTheObject() throws Exception {
+        List<String> actions = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<String> sizeBody = new AtomicReference<>();
+        server = startServer(exchange -> {
+            String action = exchange.getRequestHeaders().getFirst("x-euclid-action");
+            actions.add(action);
+            if ("get-bucket".equals(action)) {
+                sendResponse(exchange, 200, "{\"bucket\":{\"name\":\"inbox\",\"ern\":\"ern:esm:inbox\"}}");
+            } else {
+                sizeBody.set(captureRequest(exchange).body());
+                sendResponse(exchange, 200, "{\"ern\":\"ern:esm:inbox/a.xml\",\"bucketErn\":\"ern:esm:inbox\","
+                        + "\"key\":\"a.xml\",\"size\":12}");
+            }
+        });
+
+        assertTrue(newClient().existsObject("inbox", "a.xml"));
+        assertEquals(List.of("get-bucket", "get-object-size"), actions);
+        assertBodyContains(sizeBody.get(), "\"bucketErn\":\"inbox\"", "\"key\":\"a.xml\"");
+    }
+
+    @Test
+    void existsObjectIsFalseForAMissingOrUnfinishedObject() throws Exception {
+        AtomicInteger objectStatus = new AtomicInteger(404);
+        server = startServer(exchange -> {
+            if ("get-bucket".equals(exchange.getRequestHeaders().getFirst("x-euclid-action"))) {
+                sendResponse(exchange, 200, "{\"bucket\":{\"name\":\"inbox\"}}");
+            } else {
+                sendResponse(exchange, objectStatus.get(), "{\"message\":\"nope\"}");
+            }
+        });
+
+        assertFalse(newClient().existsObject("inbox", "missing.xml"));
+        objectStatus.set(409);
+        assertFalse(newClient().existsObject("inbox", "uploading.xml"));
+    }
+
+    @Test
+    void existsObjectThrowsForAMissingBucketRatherThanAnsweringNo() throws Exception {
+        server = startServer(exchange -> sendResponse(exchange, 404, "{\"message\":\"Bucket not found\"}"));
+
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newClient().existsObject("inbox", "a.xml"));
+
+        assertEquals(404, exception.statusCode());
+        assertEquals("get-bucket", exception.action());
+    }
+
+    @Test
+    void existsObjectThrowsWhenTheObjectLookupFails() throws Exception {
+        server = startServer(exchange -> {
+            if ("get-bucket".equals(exchange.getRequestHeaders().getFirst("x-euclid-action"))) {
+                sendResponse(exchange, 200, "{\"bucket\":{\"name\":\"inbox\"}}");
+            } else {
+                sendResponse(exchange, 403, "{\"message\":\"denied\"}");
+            }
+        });
+
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newClient().existsObject("inbox", "a.xml"));
+
+        assertEquals(403, exception.statusCode());
+    }
+
+    @Test
+    void countObjectsSendsARegexMatchTypeAndReadsTheSource() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"bucket-ern\",\"prefix\":\"^in/.*\\\\.xml$\","
+                    + "\"includeDirectories\":false,\"count\":9,\"matchType\":\"regex\",\"source\":\"count\"}");
+        });
+
+        CountObjectsResponse response = newClient().countObjects("bucket-ern", "^in/.*\\.xml$", "regex", false);
+
+        assertBodyContains(received.get().body(), "\"matchType\":\"regex\"", "\"prefix\":\"^in/.*\\\\.xml$\"");
+        assertEquals(9, response.count());
+        assertEquals("regex", response.matchType());
+        assertEquals("count", response.source());
+    }
+
+    @Test
+    void countObjectsLeavesOutAnUnsetMatchType() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"bucket-ern\",\"count\":7,\"source\":\"counter\"}");
+        });
+
+        CountObjectsResponse response = newClient().countObjects("bucket-ern", "", false);
+
+        assertFalse(received.get().body().contains("matchType"));
+        assertEquals("counter", response.source());
+    }
+
+    @Test
+    void countObjectsRefusesARegexCountFromAServerThatDoesNotEchoIt() throws Exception {
+        // An older ESM ignores matchType and counts the expression as a literal prefix - usually 0.
+        server = startServer(exchange -> sendResponse(exchange, 200,
+                "{\"ern\":\"bucket-ern\",\"prefix\":\"^in/\",\"includeDirectories\":false,\"count\":0}"));
+
+        assertThrows(EuclidServiceException.class,
+                () -> newClient().countObjects("bucket-ern", "^in/", "regex", false));
+    }
+
+    @Test
+    void purgeBucketSendsNotifyFalseOnlyWhenAskedForSilence() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"bucket-ern\",\"count\":5}");
+        });
+
+        newClient().purgeBucket("bucket-ern", "tmp/", false, false);
+        assertBodyContains(received.get().body(), "\"prefix\":\"tmp/\"", "\"notify\":false");
+
+        newClient().purgeBucket("bucket-ern", "tmp/", false);
+        assertFalse(received.get().body().contains("notify"),
+                "an announcing purge sends what it always sent: the server reads an absent notify as true");
+    }
+
+    @Test
+    void renameBucketReadsTheApplicationGrantAndRouteCounts() throws Exception {
+        server = startServer(exchange -> sendResponse(exchange, 200, "{\"name\":\"archive\",\"ern\":\"ern:esm:archive\","
+                + "\"objects\":12,\"subscriptions\":2,\"applications\":1,\"grants\":3,\"routes\":4}"));
+
+        RenameBucketResponse response = newClient().renameBucket("ern:esm:inbox", "archive");
+
+        assertEquals(1, response.applications());
+        assertEquals(3, response.grants());
+        assertEquals(4, response.routes());
     }
 
     private EuclidEsm newClient() {

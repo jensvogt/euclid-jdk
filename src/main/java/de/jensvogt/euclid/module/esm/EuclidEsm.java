@@ -15,6 +15,8 @@ import de.jensvogt.euclid.dto.esm.CompleteDownloadRequest;
 import de.jensvogt.euclid.dto.esm.AbortUploadRequest;
 import de.jensvogt.euclid.dto.esm.AbortUploadResponse;
 import de.jensvogt.euclid.dto.esm.CompleteUploadRequest;
+import de.jensvogt.euclid.dto.esm.CopyBucketResponse;
+import de.jensvogt.euclid.dto.esm.CopyJobResponse;
 import de.jensvogt.euclid.dto.esm.CopyObjectRequest;
 import de.jensvogt.euclid.dto.esm.CompleteUploadResponse;
 import de.jensvogt.euclid.dto.esm.CreateBucketRequest;
@@ -603,6 +605,41 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
     }
 
     /**
+     * Whether an object exists, by bucket and key.
+     *
+     * <p>Three answers, not two, for the reason {@link #existsBucket} gives: {@code true},
+     * {@code false}, or an {@link EuclidServiceException} when the question could not be answered.
+     * A bucket that is not there is the third, not {@code false} - "no" about a mistyped bucket
+     * name is the wrong answer, and a caller would go on to upload, or to report a file missing, on
+     * the strength of it. So the bucket is looked up first, and a 404 for it is thrown.
+     *
+     * <p>The object is then looked up by its record, without its bytes, so the cost is the same
+     * whatever its size. The key is matched exactly. An object still being uploaded (HTTP 409)
+     * counts as not there: it has no bytes to read yet.
+     *
+     * @param bucket the bucket's name or ERN
+     * @param key    the object's key within the bucket
+     * @return {@code true} if the object exists, {@code false} if the bucket exists but the object
+     * does not, or has not finished uploading
+     * @throws EuclidServiceException if the question could not be answered, including when there
+     *                                is no such bucket
+     * @throws IOException if an I/O error occurs during the request
+     * @throws InterruptedException if the operation is interrupted while waiting for the response
+     */
+    public boolean existsObject(String bucket, String key) throws IOException, InterruptedException {
+        getBucket(bucket);
+        try {
+            getObjectSize(bucket, key);
+            return true;
+        } catch (EuclidServiceException e) {
+            if (e.statusCode() == 404 || e.statusCode() == 409) {
+                return false;
+            }
+            throw e;
+        }
+    }
+
+    /**
      * Retrieves one bucket, by name or by ERN.
      * <p>
      * The bucket comes back exactly as a listing describes each of its own - ERN, account,
@@ -684,6 +721,66 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
         }
 
         return extractRenameBucketResponse(response.body());
+    }
+
+    /**
+     * Creates a bucket configured like an existing one and copies every object into it, without
+     * announcing the copied objects to the new bucket's subscribers.
+     *
+     * @param ern     the name or ERN of the bucket to copy
+     * @param newName the name of the new bucket, created beside the source in its namespace
+     * @return the new bucket, and the id of the job copying the objects into it
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     * @see #copyBucket(String, String, boolean)
+     */
+    public CopyBucketResponse copyBucket(String ern, String newName) throws IOException, InterruptedException {
+        return copyBucket(ern, newName, false);
+    }
+
+    /**
+     * Creates a bucket configured like an existing one - its encryption key, versioning, lifecycle
+     * rules, priority, tags and internal flag - and copies every object into it.
+     * <p>
+     * The bucket exists as soon as this returns; the objects follow in the background, and the
+     * answer carries a job id for {@link #getCopyJob(String)}. The copy survives an ESM restart:
+     * another instance carries on where it stopped.
+     * <p>
+     * Objects share their file with the original through a hard link where both are on one disk,
+     * which takes no time and no space. Only current objects are copied: not their earlier
+     * versions, and not objects the lifecycle rules have archived (restore those first). An object
+     * already in the new bucket is never overwritten. Refused with HTTP 409 when a bucket of the new
+     * name already exists, or when the source's encryption key cannot be used.
+     *
+     * @param ern     the name or ERN of the bucket to copy
+     * @param newName the name of the new bucket, created beside the source in its namespace
+     * @param notify  whether each copied object is announced to the new bucket's subscribers. Off
+     *                unless asked for: a copy of a million objects is a million events
+     * @return the new bucket, and the id of the job copying the objects into it
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     */
+    public CopyBucketResponse copyBucket(String ern, String newName, boolean notify)
+            throws IOException, InterruptedException {
+        JsonNode node = postJson("copy-bucket", Map.of("ern", ern, "newName", newName, "notify", notify));
+        return OBJECT_MAPPER.treeToValue(node, CopyBucketResponse.class);
+    }
+
+    /**
+     * Retrieves how a bucket copy started by {@link #copyBucket} is getting on, or how it went: its
+     * state, how many objects and bytes have been copied, how many share their file through a hard
+     * link, how many were skipped, and why it stopped if it failed. A finished copy can be asked
+     * after for a week.
+     *
+     * @param jobId the job id {@link CopyBucketResponse#jobId()} answered with
+     * @return the copy job
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     * @throws EuclidServiceException with status 404 if there is no such job, or the caller may not
+     * see the bucket it copies into
+     */
+    public CopyJobResponse getCopyJob(String jobId) throws IOException, InterruptedException {
+        return OBJECT_MAPPER.treeToValue(postJson("get-copy-job", Map.of("jobId", jobId)), CopyJobResponse.class);
     }
 
     /**
@@ -1385,8 +1482,31 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
      */
     public PurgeBucketResponse purgeBucket(String ern, String prefix, boolean async)
             throws IOException, InterruptedException {
-        String body = OBJECT_MAPPER.writeValueAsString(
-                PurgeBucketRequest.builder().ern(ern).prefix(prefix).async(async).build());
+        return purgeBucket(ern, prefix, async, true);
+    }
+
+    /**
+     * Purges the objects of a bucket, optionally in the background and optionally without telling
+     * anybody.
+     * <p>
+     * A purge announces every object it deletes to the bucket's subscribers, as deleting each one
+     * by hand would. {@code notify} false deletes them without a deletion event for any of them -
+     * for an operator who knows what is listening, and a clean-up a downstream consumer would
+     * otherwise act on object by object. The field is only sent when it is false: the server reads
+     * an absent one as true, so a purge that announces sends exactly what it always sent.
+     *
+     * @param ern    the Euclid Resource Name (ERN) of the bucket to be purged
+     * @param prefix only objects whose key starts with this prefix are deleted; empty purges them all
+     * @param async  whether the server answers before it has finished removing the objects
+     * @param notify whether each deletion is announced to the bucket's subscribers
+     * @return the bucket's ERN, the objects removed or taken on, and the job doing the work
+     * @throws IOException if a network or serialization error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted while waiting for the response
+     */
+    public PurgeBucketResponse purgeBucket(String ern, String prefix, boolean async, boolean notify)
+            throws IOException, InterruptedException {
+        String body = OBJECT_MAPPER.writeValueAsString(PurgeBucketRequest.builder().ern(ern).prefix(prefix)
+                .async(async).notifySubscribers(notify ? null : Boolean.FALSE).build());
         HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "esm", "purge-bucket",
                 requestHeaders("purge-bucket", body));
 
@@ -1743,8 +1863,44 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
      */
     public CountObjectsResponse countObjects(String bucketErn, String prefix, boolean includeDirectories)
             throws IOException, InterruptedException {
-        String body = OBJECT_MAPPER.writeValueAsString(Map.of("ern", bucketErn, "prefix", prefix,
-                "includeDirectories", includeDirectories));
+        return countObjects(bucketErn, prefix, null, includeDirectories);
+    }
+
+    /**
+     * Counts the objects in a bucket whose key matches the given text in the given way.
+     *
+     * <p>The whole bucket is answered from its running totals; a prefix or an expression cannot
+     * be, so the matching objects are counted. An expression that starts with {@code ^} and a
+     * literal can be narrowed with the key index; any other looks at every key in the bucket and
+     * is slow on a large one. {@link CountObjectsResponse#source()} says which it was.
+     *
+     * <p>An ESM from before {@code matchType} ignores it and counts the expression as a literal
+     * prefix - a wrong number, usually 0, with nothing to say so. A server that knows the field
+     * echoes it back, so a {@code "regex"} count whose answer does not echo it is refused with an
+     * {@link EuclidServiceException} rather than believed.
+     *
+     * @param bucketErn          the Euclid Resource Name (ERN) of the bucket whose objects are counted
+     * @param prefix             the text keys are matched against; empty counts the whole bucket
+     * @param matchType          how {@code prefix} is matched: {@code "prefix"}, {@code "endsWith"},
+     *                           {@code "contains"} or {@code "regex"}, the same as list-objects;
+     *                           null for {@code "prefix"}, in which case the field is not sent
+     * @param includeDirectories whether to count the zero-byte markers that stand for directories
+     * @return the count, what it was taken under, and where it came from
+     * @throws EuclidServiceException if the server refused the request, or did not honour a
+     *                                {@code "regex"} match type
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     */
+    public CountObjectsResponse countObjects(String bucketErn, String prefix, String matchType,
+                                             boolean includeDirectories) throws IOException, InterruptedException {
+        Map<String, Object> request = new LinkedHashMap<>();
+        request.put("ern", bucketErn);
+        request.put("prefix", prefix);
+        request.put("includeDirectories", includeDirectories);
+        if (matchType != null) {
+            request.put("matchType", matchType);
+        }
+        String body = OBJECT_MAPPER.writeValueAsString(request);
         HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "esm", "count-objects",
                 requestHeaders("count-objects", body));
 
@@ -1752,7 +1908,13 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
             throw new EuclidServiceException("esm", "count-objects", response.statusCode(), response.body());
         }
 
-        return OBJECT_MAPPER.readValue(response.body(), CountObjectsResponse.class);
+        CountObjectsResponse result = OBJECT_MAPPER.readValue(response.body(), CountObjectsResponse.class);
+        if ("regex".equals(matchType) && !"regex".equals(result.matchType())) {
+            throw new EuclidServiceException("esm", "count-objects", response.statusCode(),
+                    "this ESM does not support a regex match type for count-objects (it would count the "
+                            + "expression as a literal prefix); it needs updating");
+        }
+        return result;
     }
 
     /**
@@ -3116,7 +3278,9 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
     private static RenameBucketResponse extractRenameBucketResponse(String responseBody) throws IOException {
         JsonNode root = OBJECT_MAPPER.readTree(responseBody);
         return RenameBucketResponse.builder().name(textOrNull(root, "name")).ern(textOrNull(root, "ern"))
-                .objects(root.path("objects").asLong(0)).subscriptions(root.path("subscriptions").asLong(0)).build();
+                .objects(root.path("objects").asLong(0)).subscriptions(root.path("subscriptions").asLong(0))
+                .applications(root.path("applications").asLong(0)).grants(root.path("grants").asLong(0))
+                .routes(root.path("routes").asLong(0)).build();
     }
 
     /**
