@@ -901,7 +901,18 @@ public final class EuclidEns implements TokenRefreshable, SigningSchemeSelectabl
      */
     public ResendMessagesResponse resendMessages(String ern, String messageId, boolean async)
             throws IOException, InterruptedException {
-        String body = OBJECT_MAPPER.writeValueAsString(Map.of("ern", ern, "messageId", messageId, "async", async));
+        // Shaped the way euclid-cli sends it: messageId only when one is named and async only when
+        // asked for, so an unset value never reaches the server as a value - and a null messageId
+        // means "the whole topic" here rather than a NullPointerException.
+        Map<String, Object> request = new LinkedHashMap<>();
+        request.put("ern", ern);
+        if (messageId != null && !messageId.isEmpty()) {
+            request.put("messageId", messageId);
+        }
+        if (async) {
+            request.put("async", true);
+        }
+        String body = OBJECT_MAPPER.writeValueAsString(request);
         HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "ens", "resend-messages",
                 requestHeaders("resend-messages", body));
 

@@ -744,6 +744,76 @@ class EuclidEnsTest {
     }
 
     @Test
+    void resendMessagesForTheWholeTopicSendsOnlyTheErn() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"topic-ern\",\"resent\":0,\"held\":0}");
+        });
+
+        // The shape euclid-cli sends: no messageId when none is named, no async unless asked for.
+        newClient().resendMessages("topic-ern", null);
+
+        assertEquals("{\"ern\":\"topic-ern\"}", received.get().body());
+    }
+
+    @Test
+    void resendMessagesInTheBackgroundReportsWhatItTookOn() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 202, "{\"ern\":\"topic-ern\",\"async\":true,\"messages\":5000}");
+        });
+
+        ResendMessagesResponse response = newClient().resendMessages("topic-ern", "", true);
+
+        assertBodyContains(received.get().body(), "\"ern\":\"topic-ern\"", "\"async\":true");
+        assertFalse(received.get().body().contains("messageId"), received.get().body());
+        assertTrue(response.async());
+        assertEquals(5000, response.messages());
+        assertEquals(0, response.resent());
+        assertEquals(0, response.held());
+    }
+
+    @Test
+    void existsTopicIsTrueWhenTheErnResolves() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"name\":\"orders\",\"ern\":\"ern:ens:eu-central-1:863459426936:topic/orders\"}");
+        });
+
+        assertTrue(newClient().existsTopic("orders"));
+        assertEquals("get-topic-ern", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"name\":\"orders\"");
+    }
+
+    @Test
+    void existsTopicIsFalseOnlyForNotFound() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 404, "{\"error\":\"Topic not found\"}");
+        });
+
+        assertFalse(newClient().existsTopic("missing"));
+    }
+
+    @Test
+    void existsTopicSurfacesAnAnswerThatIsNotNotFound() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 403, "{\"error\":\"Forbidden\"}");
+        });
+
+        // A refused permission is "could not tell", not "absent" - euclid-cli's exit code 2.
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newClient().existsTopic("orders"));
+
+        assertEquals("get-topic-ern", exception.action());
+        assertEquals(403, exception.statusCode());
+    }
+
+    @Test
     void resendMessagesSurfacesAStoppedTopic() throws Exception {
         server = startServer(exchange -> {
             exchange.getRequestBody().readAllBytes();
