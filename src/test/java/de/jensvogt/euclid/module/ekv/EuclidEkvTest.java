@@ -199,6 +199,45 @@ class EuclidEkvTest {
     }
 
     @Test
+    void existsTableAsksGetTableAndAnswersTrue() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, tableJson(42));
+        });
+
+        assertTrue(newClient().existsTable("suppliers"));
+        assertEquals("get-table", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"name\":\"suppliers\"");
+    }
+
+    @Test
+    void existsTableAnswersFalseOnlyForA404() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 404, "{\"error\":\"Table does not exist: nope\"}");
+        });
+
+        assertFalse(newClient().existsTable("nope"));
+    }
+
+    // A refused permission is "could not tell", not "not there" - reading it as false would have a
+    // caller recreating a table over an outage.
+    @Test
+    void existsTableSurfacesAnythingButA404() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 403, "{\"error\":\"Access denied\"}");
+        });
+
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newClient().existsTable("suppliers"));
+
+        assertEquals("get-table", exception.action());
+        assertEquals(403, exception.statusCode());
+    }
+
+    @Test
     void listTablesParsesThePageAndTheTotal() throws Exception {
         AtomicReference<SignableRequest> received = new AtomicReference<>();
         server = startServer(exchange -> {
