@@ -4,6 +4,10 @@ import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import de.jensvogt.euclid.dto.eam.CopyUserGroupRequest;
+import de.jensvogt.euclid.dto.eam.CopyUserGroupResponse;
+import de.jensvogt.euclid.dto.eam.CopyUserRequest;
+import de.jensvogt.euclid.dto.eam.CopyUserResponse;
 import de.jensvogt.euclid.dto.eam.GrantRoleRequest;
 import de.jensvogt.euclid.dto.eam.ListGrantsResponse;
 import de.jensvogt.euclid.dto.eam.ListAccountsRequest;
@@ -294,6 +298,98 @@ class EuclidSessionTest {
         assertEquals("eam", exception.service());
         assertEquals("change-email", exception.action());
         assertEquals(409, exception.statusCode());
+    }
+
+    @Test
+    void copyUserSendsAllFourFieldsAndParsesTheCopy() throws Exception {
+        AtomicReference<CapturedRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(capture(exchange));
+            sendResponse(exchange, 201, "{\"metadata\":{\"region\":\"eu-central-1\",\"accountId\":\"863459426936\",\"user\":\"alice\"},"
+                    + "\"user\":" + userJson("carol") + ",\"copiedFrom\":\"bob\",\"grants\":3,\"groups\":2}");
+        });
+
+        CopyUserResponse response = newSession().copyUser("bob", "carol", "carol@example.com", "s3cret");
+
+        assertEquals("copy-user", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"userId\":\"bob\"", "\"newUserId\":\"carol\"",
+                "\"email\":\"carol@example.com\"", "\"password\":\"s3cret\"");
+        assertEquals("carol", response.user().userId());
+        assertEquals("bob", response.copiedFrom());
+        assertEquals(3, response.grants());
+        assertEquals(2, response.groups());
+        assertEquals("alice", response.metadata().user());
+    }
+
+    @Test
+    void copyUserSurfacesATakenId() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 409, "{\"error\":\"User already exists, userId: carol\"}");
+        });
+
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newSession().copyUser(CopyUserRequest.builder().userId("bob").newUserId("carol")
+                        .email("carol@example.com").password("s3cret").build()));
+
+        assertEquals("eam", exception.service());
+        assertEquals("copy-user", exception.action());
+        assertEquals(409, exception.statusCode());
+    }
+
+    @Test
+    void copyUserGroupSendsBothNamesAndParsesTheCopy() throws Exception {
+        AtomicReference<CapturedRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(capture(exchange));
+            sendResponse(exchange, 201, "{\"userGroup\":" + userGroupJson("ops-copy")
+                    + ",\"copiedFrom\":\"ops\",\"members\":1,\"grants\":4}");
+        });
+
+        CopyUserGroupResponse response = newSession().copyUserGroup("ern:eam:group/ops", "ops-copy");
+
+        assertEquals("copy-user-group", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"name\":\"ern:eam:group/ops\"", "\"newName\":\"ops-copy\"");
+        assertEquals("ops-copy", response.userGroup().name());
+        assertEquals(List.of("bob"), response.userGroup().userIds());
+        assertEquals("ops", response.copiedFrom());
+        assertEquals(1, response.members());
+        assertEquals(4, response.grants());
+        assertNull(response.metadata(), "no metadata in the answer must read as none rather than fail");
+    }
+
+    @Test
+    void copyUserGroupSurfacesAGroupThatDoesNotExist() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 404, "{\"error\":\"User group not found: ops\"}");
+        });
+
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newSession().copyUserGroup(CopyUserGroupRequest.builder().name("ops").newName("ops-copy").build()));
+
+        assertEquals("copy-user-group", exception.action());
+        assertEquals(404, exception.statusCode());
+    }
+
+    @Test
+    void regexListingsSendThePatternInThePrefixField() throws Exception {
+        Map<String, String> bodies = new ConcurrentHashMap<>();
+        server = startServer(exchange -> {
+            CapturedRequest captured = capture(exchange);
+            bodies.put(captured.header("x-euclid-action"), captured.body());
+            sendResponse(exchange, 200, "{\"total\":0}");
+        });
+
+        EuclidSession session = newSession();
+        session.listUsers(ListUserRequest.builder().prefix("^bo.*$").matchType("regex").build());
+        session.listUserGroups(ListUserGroupsRequest.builder().prefix("ops|dev").matchType("regex").build());
+        session.listRoles(ListRolesRequest.builder().prefix("^read").matchType("regex").build());
+
+        assertBodyContains(bodies.get("list-users"), "\"prefix\":\"^bo.*$\"", "\"matchType\":\"regex\"");
+        assertBodyContains(bodies.get("list-user-groups"), "\"prefix\":\"ops|dev\"", "\"matchType\":\"regex\"");
+        assertBodyContains(bodies.get("list-roles"), "\"prefix\":\"^read\"", "\"matchType\":\"regex\"",
+                "\"includeBuiltin\":true");
     }
 
     @Test
