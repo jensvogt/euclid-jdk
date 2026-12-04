@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.62](https://github.com/jensvogt/euclid-jdk/compare/euclid-jdk-v0.1.61...euclid-jdk-v0.1.62) (2026-12-04)
+
+
+### Features
+
+* sync EAM with euclid-cli ([3501149](https://github.com/jensvogt/euclid-jdk/commit/3501149346533b91b38b8bbf300a95b98806ec8b))
+* sync EKM with euclid-cli ([404dac1](https://github.com/jensvogt/euclid-jdk/commit/404dac126702c894144f9c0b440ed1653e5a1b31))
+* sync EKV with euclid-cli ([c400c78](https://github.com/jensvogt/euclid-jdk/commit/c400c784d89e3523850a1b85bbb9203e7c6ad31f))
+* sync ENS with euclid-cli ([12ebe7f](https://github.com/jensvogt/euclid-jdk/commit/12ebe7f5799c466249175302f4d8162d528dfeca))
+* sync EQS with euclid-cli ([ee83855](https://github.com/jensvogt/euclid-jdk/commit/ee8385580a256642cf7e5cd7b3e39652a46d39f0))
+* sync ESM with euclid-cli ([91ac900](https://github.com/jensvogt/euclid-jdk/commit/91ac90071f60d994b4e3e8c721590b1fa5c1fe1e))
+
+
+### Bug Fixes
+
+* synchronize EQS, EAM, ENS, ESM ([b6db5e0](https://github.com/jensvogt/euclid-jdk/commit/b6db5e06b612f786340a8535256836fa8ad278f2))
+
 ## [0.1.61](https://github.com/jensvogt/euclid-jdk/compare/euclid-jdk-v0.1.60...euclid-jdk-v0.1.61) (2026-11-22)
 
 
