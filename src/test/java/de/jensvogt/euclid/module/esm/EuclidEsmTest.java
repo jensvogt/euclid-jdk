@@ -25,6 +25,7 @@ import de.jensvogt.euclid.dto.esm.CreateBucketResponse;
 import de.jensvogt.euclid.dto.esm.DeleteObjectsResponse;
 import de.jensvogt.euclid.dto.esm.DisableEncryptionResponse;
 import de.jensvogt.euclid.dto.esm.EnableEncryptionResponse;
+import de.jensvogt.euclid.dto.esm.GetBucketCountResponse;
 import de.jensvogt.euclid.dto.esm.GetBucketErnResponse;
 import de.jensvogt.euclid.dto.esm.GetBucketSizeResponse;
 import de.jensvogt.euclid.dto.esm.CountObjectsResponse;
@@ -1274,6 +1275,86 @@ class EuclidEsmTest {
         assertBodyContains(received.get().body(), "\"ern\":\"bucket-ern\"");
         assertEquals("bucket-ern", response.ern());
         assertEquals(42, response.count());
+    }
+
+    @Test
+    void getObjectCountExactCountsTheBucket() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200,
+                    "{\"ern\":\"bucket-ern\",\"prefix\":\"\",\"includeDirectories\":false,\"count\":9}");
+        });
+
+        GetObjectCountResponse response = newClient().getObjectCount("bucket-ern", true);
+
+        assertEquals("count-objects", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"ern\":\"bucket-ern\"", "\"prefix\":\"\"",
+                "\"includeDirectories\":false");
+        assertEquals("bucket-ern", response.ern());
+        assertEquals(9, response.count());
+    }
+
+    @Test
+    void getObjectCountNotExactReadsTheStoredTotal() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"bucket-ern\",\"count\":42}");
+        });
+
+        GetObjectCountResponse response = newClient().getObjectCount("bucket-ern", false);
+
+        assertEquals("get-object-count", received.get().header("x-euclid-action"));
+        assertEquals(42, response.count());
+    }
+
+    @Test
+    void getBucketCountAsksListBucketsForOnePageAndReturnsItsTotal() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"buckets\":[{\"name\":\"photos\"}],\"total\":12}");
+        });
+
+        GetBucketCountResponse response = newClient().getBucketCount("^ph", "regex", true);
+
+        assertEquals("list-buckets", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"prefix\":\"^ph\"", "\"matchType\":\"regex\"",
+                "\"pageSize\":1", "\"pageIndex\":0", "\"includeInternal\":true");
+        assertEquals(12, response.count());
+        assertEquals("^ph", response.prefix());
+        assertEquals("regex", response.matchType());
+        assertTrue(response.includeInternal());
+    }
+
+    @Test
+    void getBucketCountWithoutFilterSendsNoMatchTypeAndEchoesNoFilter() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"buckets\":[],\"total\":4}");
+        });
+
+        GetBucketCountResponse response = newClient().getBucketCount();
+
+        assertFalse(received.get().body().contains("matchType"),
+                "an unset match type stays off the wire, as list-buckets leaves it off");
+        assertFalse(received.get().body().contains("includeInternal"));
+        assertEquals(4, response.count());
+        assertNull(response.prefix());
+        assertNull(response.matchType());
+        assertFalse(response.includeInternal());
+    }
+
+    @Test
+    void getBucketCountRefusesAnAnswerWithoutTotal() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 200, "{\"buckets\":[]}");
+        });
+
+        assertThrows(EuclidServiceException.class, () -> newClient().getBucketCount("ph"));
     }
 
     @Test
