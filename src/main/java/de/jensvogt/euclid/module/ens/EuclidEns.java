@@ -21,6 +21,7 @@ import de.jensvogt.euclid.dto.ens.GetTopicRequest;
 import de.jensvogt.euclid.dto.ens.GetTopicResponse;
 import de.jensvogt.euclid.dto.ens.GetMessageRequest;
 import de.jensvogt.euclid.dto.ens.GetMessageResponse;
+import de.jensvogt.euclid.dto.ens.GetTopicCountResponse;
 import de.jensvogt.euclid.dto.ens.GetTopicErnRequest;
 import de.jensvogt.euclid.dto.ens.GetTopicErnResponse;
 import de.jensvogt.euclid.dto.ens.GetTopicMetadataRequest;
@@ -279,6 +280,72 @@ public final class EuclidEns implements TokenRefreshable, SigningSchemeSelectabl
         }
 
         return extractListTopicsResponse(response.body());
+    }
+
+    /**
+     * Counts every topic of this client's account and namespace.
+     *
+     * @return the number of topics
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @see #getTopicCount(String, String)
+     */
+    public GetTopicCountResponse getTopicCount() throws IOException, InterruptedException {
+        return getTopicCount("", "");
+    }
+
+    /**
+     * Counts the topics whose name starts with {@code prefix}.
+     *
+     * @param prefix the text topic names must start with; empty counts every topic
+     * @return the number of matching topics, with the prefix echoed back
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @see #getTopicCount(String, String)
+     */
+    public GetTopicCountResponse getTopicCount(String prefix) throws IOException, InterruptedException {
+        return getTopicCount(prefix, "");
+    }
+
+    /**
+     * Counts the topics whose name matches {@code prefix} the way {@code matchType} says - the
+     * counterpart of {@code euclid-cli ens get-topic-count}.
+     * <p>
+     * There is no count operation of its own: this is the total {@code list-topics} already
+     * answers with, which the server counts under the filter independently of the page. One topic
+     * per page is asked for rather than none, since a page size of zero means "no paging" and would
+     * send every topic back. An answer without a total is refused rather than read as zero.
+     *
+     * @param prefix    the text topic names are matched against; empty counts every topic
+     * @param matchType {@code "prefix"}, {@code "endsWith"}, {@code "contains"} or {@code "regex"};
+     *                  empty or null means {@code "prefix"}
+     * @return the number of matching topics, with the filter echoed back
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @throws EuclidServiceException if the server refused the request (HTTP 400 for an unknown
+     * match type or an invalid regex), or answered without a total
+     */
+    public GetTopicCountResponse getTopicCount(String prefix, String matchType)
+            throws IOException, InterruptedException {
+        String filter = prefix == null ? "" : prefix;
+        String match = matchType == null ? "" : matchType;
+        String body = OBJECT_MAPPER.writeValueAsString(
+                ListTopicsRequest.builder().prefix(filter).matchType(match).pageSize(1).pageIndex(0).build());
+        HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "ens", "list-topics",
+                requestHeaders("list-topics", body));
+
+        if (response.statusCode() / 100 != 2) {
+            throw new EuclidServiceException("ens", "list-topics", response.statusCode(), response.body());
+        }
+
+        JsonNode total = OBJECT_MAPPER.readTree(response.body()).path("total");
+        if (!total.isNumber()) {
+            throw new EuclidServiceException("ens", "list-topics", response.statusCode(),
+                    "get-topic-count: the server's answer carries no total: " + response.body());
+        }
+        return filter.isEmpty()
+                ? new GetTopicCountResponse(null, null, total.asLong())
+                : new GetTopicCountResponse(filter, match.isEmpty() ? "prefix" : match, total.asLong());
     }
 
     /**

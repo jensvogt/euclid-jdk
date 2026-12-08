@@ -21,6 +21,7 @@ import de.jensvogt.euclid.dto.eqs.GetQueueRequest;
 import de.jensvogt.euclid.dto.eqs.GetQueueResponse;
 import de.jensvogt.euclid.dto.eqs.GetMessageRequest;
 import de.jensvogt.euclid.dto.eqs.GetMessageResponse;
+import de.jensvogt.euclid.dto.eqs.GetQueueCountResponse;
 import de.jensvogt.euclid.dto.eqs.GetQueueErnRequest;
 import de.jensvogt.euclid.dto.eqs.GetQueueErnResponse;
 import de.jensvogt.euclid.dto.eqs.GetQueueMetadataRequest;
@@ -433,6 +434,78 @@ public final class EuclidEqs implements TokenRefreshable, SigningSchemeSelectabl
         }
 
         return extractListQueueResponse(response.body());
+    }
+
+    /**
+     * Counts the queues of this client's account and namespace, without euclid's own.
+     *
+     * @return the number of queues
+     * @throws IOException If an I/O error occurs during the operation.
+     * @throws InterruptedException If the operation is interrupted during execution.
+     * @see #getQueueCount(String, String, boolean)
+     */
+    public GetQueueCountResponse getQueueCount() throws IOException, InterruptedException {
+        return getQueueCount("", "", false);
+    }
+
+    /**
+     * Counts the queues whose name starts with {@code prefix}, without euclid's own.
+     *
+     * @param prefix the text queue names must start with; empty counts every queue
+     * @return the number of matching queues, with the prefix echoed back
+     * @throws IOException If an I/O error occurs during the operation.
+     * @throws InterruptedException If the operation is interrupted during execution.
+     * @see #getQueueCount(String, String, boolean)
+     */
+    public GetQueueCountResponse getQueueCount(String prefix) throws IOException, InterruptedException {
+        return getQueueCount(prefix, "", false);
+    }
+
+    /**
+     * Counts the queues whose name matches {@code prefix} the way {@code matchType} says - the
+     * counterpart of {@code euclid-cli eqs get-queue-count}.
+     * <p>
+     * There is no count operation of its own: this is the total {@code list-queues} already
+     * answers with, which the server counts under the filter independently of the page. One queue
+     * per page is asked for rather than none, since a page size of zero means "no paging" and would
+     * send every queue back. An answer without a total is refused rather than read as zero.
+     * <p>
+     * Euclid's own queues - the plumbing behind listeners and deliveries - are left out unless
+     * {@code includeInternal} is set, and that is honoured for administrators only: the same rule
+     * {@link #listQueues(ListQueueRequest)} follows.
+     *
+     * @param prefix          the text queue names are matched against; empty counts every queue
+     * @param matchType       {@code "prefix"}, {@code "endsWith"}, {@code "contains"} or
+     *                        {@code "regex"}; empty or null means {@code "prefix"}
+     * @param includeInternal whether euclid's own queues are counted as well
+     * @return the number of matching queues, with the filter echoed back
+     * @throws IOException If an I/O error occurs during the operation.
+     * @throws InterruptedException If the operation is interrupted during execution.
+     * @throws EuclidServiceException if the server refused the request (HTTP 400 for an unknown
+     * match type or an invalid regex), or answered without a total
+     */
+    public GetQueueCountResponse getQueueCount(String prefix, String matchType, boolean includeInternal)
+            throws IOException, InterruptedException {
+        String filter = prefix == null ? "" : prefix;
+        String match = matchType == null ? "" : matchType;
+        String body = OBJECT_MAPPER.writeValueAsString(ListQueueRequest.builder().prefix(filter).matchType(match)
+                .pageSize(1).pageIndex(0).includeInternal(includeInternal).build());
+        HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "eqs", "list-queues",
+                requestHeaders("list-queues", body));
+
+        if (response.statusCode() / 100 != 2) {
+            throw new EuclidServiceException("eqs", "list-queues", response.statusCode(), response.body());
+        }
+
+        JsonNode total = OBJECT_MAPPER.readTree(response.body()).path("total");
+        if (!total.isNumber()) {
+            throw new EuclidServiceException("eqs", "list-queues", response.statusCode(),
+                    "get-queue-count: the server's answer carries no total: " + response.body());
+        }
+        return filter.isEmpty()
+                ? new GetQueueCountResponse(null, null, includeInternal, total.asLong())
+                : new GetQueueCountResponse(filter, match.isEmpty() ? "prefix" : match, includeInternal,
+                total.asLong());
     }
 
     /**

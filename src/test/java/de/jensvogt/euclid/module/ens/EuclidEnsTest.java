@@ -10,6 +10,7 @@ import de.jensvogt.euclid.dto.com.Variant;
 import de.jensvogt.euclid.dto.ens.CreateTopicResponse;
 import de.jensvogt.euclid.dto.ens.GetMessageAttributeResponse;
 import de.jensvogt.euclid.dto.ens.GetMessageCountResponse;
+import de.jensvogt.euclid.dto.ens.GetTopicCountResponse;
 import de.jensvogt.euclid.dto.ens.GetTopicErnResponse;
 import de.jensvogt.euclid.dto.ens.GetTopicMetadataResponse;
 import de.jensvogt.euclid.dto.ens.ListMessagesResponse;
@@ -205,6 +206,64 @@ class EuclidEnsTest {
         assertEquals("orders", topic.name());
         assertEquals("prod", topic.tags().get("env"));
         assertEquals(3, topic.messages());
+    }
+
+    @Test
+    void getTopicCountAsksListTopicsForOnePageAndReturnsItsTotal() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"topics\":[{\"name\":\"orders\"}],\"total\":17}");
+        });
+
+        GetTopicCountResponse response = newClient().getTopicCount("^ord", "regex");
+
+        // One topic per page, not none: a page size of zero means "no paging" and would send
+        // every topic back just to read the total.
+        assertEquals("list-topics", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"prefix\":\"^ord\"", "\"matchType\":\"regex\"",
+                "\"pageSize\":1", "\"pageIndex\":0");
+        assertEquals(17, response.count());
+        assertEquals("^ord", response.prefix());
+        assertEquals("regex", response.matchType());
+    }
+
+    @Test
+    void getTopicCountWithoutFilterEchoesNoFilter() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 200, "{\"topics\":[],\"total\":0}");
+        });
+
+        GetTopicCountResponse response = newClient().getTopicCount();
+
+        assertEquals(0, response.count());
+        assertNull(response.prefix());
+        assertNull(response.matchType());
+    }
+
+    @Test
+    void getTopicCountDefaultsTheEchoedMatchTypeToPrefix() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 200, "{\"topics\":[],\"total\":3}");
+        });
+
+        GetTopicCountResponse response = newClient().getTopicCount("ord");
+
+        assertEquals("ord", response.prefix());
+        assertEquals("prefix", response.matchType());
+        assertEquals(3, response.count());
+    }
+
+    @Test
+    void getTopicCountRefusesAnAnswerWithoutTotal() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 200, "{\"topics\":[]}");
+        });
+
+        assertThrows(EuclidServiceException.class, () -> newClient().getTopicCount());
     }
 
     @Test

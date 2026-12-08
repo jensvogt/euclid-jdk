@@ -16,6 +16,7 @@ import de.jensvogt.euclid.dto.eqs.CreateQueueResponse;
 import de.jensvogt.euclid.dto.eqs.GetMessageAttributeResponse;
 import de.jensvogt.euclid.dto.eqs.GetMessageCountResponse;
 import de.jensvogt.euclid.dto.eqs.GetMessageMetadataResponse;
+import de.jensvogt.euclid.dto.eqs.GetQueueCountResponse;
 import de.jensvogt.euclid.dto.eqs.GetQueueErnResponse;
 import de.jensvogt.euclid.dto.eqs.GetQueueMetadataResponse;
 import de.jensvogt.euclid.dto.eqs.ListMessagesRequest;
@@ -50,6 +51,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -229,6 +231,68 @@ class EuclidEqsTest {
         assertEquals(1, queue.delayed());
         assertEquals("MEDIUM", queue.priority());
         assertNullSafe(queue.deadLetterQueueArn());
+    }
+
+    @Test
+    void getQueueCountAsksListQueuesForOnePageAndReturnsItsTotal() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"queues\":[{\"name\":\"orders\"}],\"total\":23}");
+        });
+
+        GetQueueCountResponse response = newClient().getQueueCount("^ord", "regex", true);
+
+        // One queue per page, not none: a page size of zero means "no paging" and would send
+        // every queue back just to read the total.
+        assertEquals("list-queues", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"prefix\":\"^ord\"", "\"matchType\":\"regex\"",
+                "\"pageSize\":1", "\"pageIndex\":0", "\"includeInternal\":true");
+        assertEquals(23, response.count());
+        assertEquals("^ord", response.prefix());
+        assertEquals("regex", response.matchType());
+        assertTrue(response.includeInternal());
+    }
+
+    @Test
+    void getQueueCountWithoutFilterLeavesInternalQueuesOutAndEchoesNoFilter() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"queues\":[],\"total\":5}");
+        });
+
+        GetQueueCountResponse response = newClient().getQueueCount();
+
+        assertBodyContains(received.get().body(), "\"prefix\":\"\"", "\"includeInternal\":false");
+        assertEquals(5, response.count());
+        assertNull(response.prefix());
+        assertNull(response.matchType());
+        assertFalse(response.includeInternal());
+    }
+
+    @Test
+    void getQueueCountDefaultsTheEchoedMatchTypeToPrefix() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 200, "{\"queues\":[],\"total\":2}");
+        });
+
+        GetQueueCountResponse response = newClient().getQueueCount("ord");
+
+        assertEquals("ord", response.prefix());
+        assertEquals("prefix", response.matchType());
+        assertEquals(2, response.count());
+    }
+
+    @Test
+    void getQueueCountRefusesAnAnswerWithoutTotal() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 200, "{\"queues\":[]}");
+        });
+
+        assertThrows(EuclidServiceException.class, () -> newClient().getQueueCount());
     }
 
     @Test

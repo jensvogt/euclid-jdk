@@ -39,6 +39,7 @@ import de.jensvogt.euclid.dto.esm.EnableEncryptionRequest;
 import de.jensvogt.euclid.dto.esm.EnableEncryptionResponse;
 import de.jensvogt.euclid.dto.esm.GetBucketRequest;
 import de.jensvogt.euclid.dto.esm.GetBucketResponse;
+import de.jensvogt.euclid.dto.esm.GetBucketCountResponse;
 import de.jensvogt.euclid.dto.esm.GetBucketErnRequest;
 import de.jensvogt.euclid.dto.esm.GetBucketErnResponse;
 import de.jensvogt.euclid.dto.esm.GetBucketSizeRequest;
@@ -546,6 +547,79 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
         }
 
         return extractListBucketsResponse(response.body());
+    }
+
+    /**
+     * Counts the buckets of this client's account and namespace, without euclid's own.
+     *
+     * @return the number of buckets
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     * @see #getBucketCount(String, String, boolean)
+     */
+    public GetBucketCountResponse getBucketCount() throws IOException, InterruptedException {
+        return getBucketCount("", null, false);
+    }
+
+    /**
+     * Counts the buckets whose name starts with {@code prefix}, without euclid's own.
+     *
+     * @param prefix the text bucket names must start with; empty counts every bucket
+     * @return the number of matching buckets, with the prefix echoed back
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     * @see #getBucketCount(String, String, boolean)
+     */
+    public GetBucketCountResponse getBucketCount(String prefix) throws IOException, InterruptedException {
+        return getBucketCount(prefix, null, false);
+    }
+
+    /**
+     * Counts the buckets whose name matches {@code prefix} the way {@code matchType} says - the
+     * counterpart of {@code euclid-cli esm get-bucket-count}.
+     * <p>
+     * There is no count operation of its own: this is the total {@code list-buckets} already
+     * answers with, which the server counts under the filter independently of the page. One bucket
+     * per page is asked for rather than none, since a page size of zero means "no paging" and would
+     * send every bucket back. An answer without a total is refused rather than read as zero.
+     * <p>
+     * Euclid's own buckets are left out unless {@code includeInternal} is set, and that is
+     * honoured for EAM administrators only - the same rule {@link #listBuckets(ListBucketsRequest)}
+     * follows.
+     *
+     * @param prefix          the text bucket names are matched against; empty counts every bucket
+     * @param matchType       {@code "prefix"}, {@code "endsWith"}, {@code "contains"} or
+     *                        {@code "regex"}; empty or null means {@code "prefix"}, and the field is
+     *                        then not sent
+     * @param includeInternal whether euclid's own buckets are counted as well
+     * @return the number of matching buckets, with the filter echoed back
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     * @throws EuclidServiceException if the server refused the request (HTTP 400 for an unknown
+     * match type or a regex that does not compile), or answered without a total
+     */
+    public GetBucketCountResponse getBucketCount(String prefix, String matchType, boolean includeInternal)
+            throws IOException, InterruptedException {
+        String filter = prefix == null ? "" : prefix;
+        String match = matchType == null || matchType.isEmpty() ? null : matchType;
+        String body = OBJECT_MAPPER.writeValueAsString(ListBucketsRequest.builder().prefix(filter).matchType(match)
+                .pageSize(1).pageIndex(0).includeInternal(includeInternal).build());
+        HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "esm", "list-buckets",
+                requestHeaders("list-buckets", body));
+
+        if (response.statusCode() / 100 != 2) {
+            throw new EuclidServiceException("esm", "list-buckets", response.statusCode(), response.body());
+        }
+
+        JsonNode total = OBJECT_MAPPER.readTree(response.body()).path("total");
+        if (!total.isNumber()) {
+            throw new EuclidServiceException("esm", "list-buckets", response.statusCode(),
+                    "get-bucket-count: the server's answer carries no total: " + response.body());
+        }
+        return filter.isEmpty()
+                ? new GetBucketCountResponse(null, null, includeInternal, total.asLong())
+                : new GetBucketCountResponse(filter, match == null ? "prefix" : match, includeInternal,
+                total.asLong());
     }
 
     /**
@@ -1798,6 +1872,34 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
 
         JsonNode root = OBJECT_MAPPER.readTree(response.body());
         return GetObjectCountResponse.builder().ern(textOrNull(root, "ern")).count(root.path("count").asLong(0)).build();
+    }
+
+    /**
+     * Returns a bucket's object count, either the stored total or counted now - the counterpart
+     * of {@code euclid-cli esm get-object-count [--exact]}.
+     *
+     * <p>Without {@code exact} this is {@link #getObjectCount(String)}: the stored running total,
+     * cheap and only as current as the last recount. With it the objects are counted, the way
+     * {@link #countObjects(String)} counts them - exact at the moment of asking, directory markers
+     * left out, and costing what counting a large bucket costs. To count under a prefix, or with
+     * the directory markers, use {@link #countObjects(String, String, boolean)}.
+     *
+     * @param bucketErn the Euclid Resource Name (ERN) of the bucket
+     * @param exact     whether to count for real rather than read the stored total
+     * @return the bucket ERN and its object count
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     */
+    public GetObjectCountResponse getObjectCount(String bucketErn, boolean exact)
+            throws IOException, InterruptedException {
+        if (!exact) {
+            return getObjectCount(bucketErn);
+        }
+        CountObjectsResponse counted = countObjects(bucketErn);
+        return GetObjectCountResponse.builder()
+                .ern(counted.ern() != null ? counted.ern() : bucketErn)
+                .count(counted.count())
+                .build();
     }
 
     /**
