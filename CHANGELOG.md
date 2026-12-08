@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.63](https://github.com/jensvogt/euclid-jdk/compare/euclid-jdk-v0.1.62...euclid-jdk-v0.1.63) (2026-12-08)
+
+
+### Bug Fixes
+
+* include changes to ESM EQS and ENS ([80ea82b](https://github.com/jensvogt/euclid-jdk/commit/80ea82b4c092c1b38d0365445074a3b157db7ec9))
+* include changes to ESM EQS and ENS ([97cf7a8](https://github.com/jensvogt/euclid-jdk/commit/97cf7a8369c6ee665b5613b4d1a116a505216383))
+
 ## [0.1.62](https://github.com/jensvogt/euclid-jdk/compare/euclid-jdk-v0.1.61...euclid-jdk-v0.1.62) (2026-12-04)
 
 
