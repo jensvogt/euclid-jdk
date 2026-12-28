@@ -8,7 +8,12 @@ import de.jensvogt.euclid.auth.SignableRequest;
 import de.jensvogt.euclid.auth.SigningScheme;
 import de.jensvogt.euclid.auth.SigningSchemeSelectable;
 import de.jensvogt.euclid.auth.TokenRefreshable;
+import de.jensvogt.euclid.dto.eap.ApplicationLogsResponse;
 import de.jensvogt.euclid.dto.eap.ApplicationRequest;
+import de.jensvogt.euclid.dto.eap.ClearJobHistoryResponse;
+import de.jensvogt.euclid.dto.eap.DeleteJobRunResponse;
+import de.jensvogt.euclid.dto.eap.ListJobRunsResponse;
+import de.jensvogt.euclid.dto.eap.LogsSubscribeRequest;
 import de.jensvogt.euclid.dto.eap.ApplyInfrastructureResponse;
 import de.jensvogt.euclid.dto.eap.AssignInstanceRequest;
 import de.jensvogt.euclid.dto.eap.AssignInstanceResponse;
@@ -34,6 +39,10 @@ import de.jensvogt.euclid.dto.eap.model.ApplicationEndpoint;
 import de.jensvogt.euclid.dto.eap.model.ApplicationType;
 import de.jensvogt.euclid.dto.eap.model.EgressLimits;
 import de.jensvogt.euclid.dto.eap.model.EgressSite;
+import de.jensvogt.euclid.dto.eap.model.JobRun;
+import de.jensvogt.euclid.dto.eap.model.LogBatch;
+import de.jensvogt.euclid.dto.eap.model.LogTarget;
+import de.jensvogt.euclid.dto.eap.model.LogsAck;
 import de.jensvogt.euclid.dto.eap.model.KeptResource;
 import de.jensvogt.euclid.dto.eap.model.Node;
 import de.jensvogt.euclid.dto.eap.model.NodeApplication;
@@ -45,11 +54,17 @@ import de.jensvogt.euclid.http.EuclidHttpClient;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /**
@@ -93,6 +108,20 @@ public final class EuclidEap implements TokenRefreshable, SigningSchemeSelectabl
      * {@code x-euclid-target} header.
      */
     private static final String TARGET = "eap";
+
+    /**
+     * The {@code x-euclid-target} and {@code x-euclid-action} the log stream's handshake is signed
+     * as - what euclid-cli's {@code WsClient} signs it as. The gateway does not route an upgrade by
+     * them; they are there because a signature covers them.
+     */
+    private static final String WS_TARGET = "gateway";
+    private static final String WS_ACTION = "websocket";
+
+    /**
+     * How long {@link #tailLogs(LogsSubscribeRequest)} waits for the next frame, and how long a log
+     * stream's handshake may take, when the caller does not say.
+     */
+    private static final Duration DEFAULT_LOG_TIMEOUT = Duration.ofSeconds(30);
 
     /**
      * The base URL of the Euclid server this instance talks to.
@@ -409,7 +438,8 @@ public final class EuclidEap implements TokenRefreshable, SigningSchemeSelectabl
      * <p>
      * Only the session's namespace is searched: every other action resolves an application ID in
      * the namespace it is made in, so a listing that crossed namespaces would show applications the
-     * caller could not then address.
+     * caller could not then address. {@link ListApplicationsRequest#type()} narrows the listing to
+     * JOBs or PROCESSes on the server, as {@code euclid eap list-applications --type} does.
      *
      * @param request the search text and how to match it
      * @return the matching applications
@@ -457,6 +487,268 @@ public final class EuclidEap implements TokenRefreshable, SigningSchemeSelectabl
      */
     public void deleteApplication(String applicationId) throws IOException, InterruptedException {
         post("delete-application", applicationBody(applicationId));
+    }
+
+    /**
+     * Lists the first page of a JOB application's runs, fifty of them, newest first.
+     *
+     * @param applicationId the ID of the application
+     * @return the page, and how many runs there are in all
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @see #listJobRuns(String, long, long)
+     */
+    public ListJobRunsResponse listJobRuns(String applicationId) throws IOException, InterruptedException {
+        return listJobRuns(applicationId, 50, 0);
+    }
+
+    /**
+     * Lists a JOB application's runs, newest first: when each process started and ended, how long it
+     * took, the node it ran on, and how it ended.
+     * <p>
+     * A run that failed and was retried shows one row per attempt. Runs are kept for the server's
+     * {@code euclid.modules.eap.job-history-retention-days}, 90 by default, so a nightly job can be
+     * compared with last month's; a PROCESS application keeps none, and answers with an empty page
+     * and its type rather than with an error.
+     *
+     * @param applicationId the ID of the application
+     * @param pageSize      runs per page; 0 lists every run
+     * @param pageIndex     the zero-based page
+     * @return the page, and how many runs there are in all
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @throws de.jensvogt.euclid.exception.EuclidServiceException with status 404 for an unknown
+     * application
+     */
+    public ListJobRunsResponse listJobRuns(String applicationId, long pageSize, long pageIndex)
+            throws IOException, InterruptedException {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("applicationId", applicationId);
+        body.put("pageSize", pageSize);
+        body.put("pageIndex", pageIndex);
+        return toListJobRunsResponse(post("list-job-runs", OBJECT_MAPPER.writeValueAsString(body)));
+    }
+
+    /**
+     * Removes a JOB application's ended runs - COMPLETED, CRASHED, OOM_KILLED, STOPPED and LOST -
+     * from its history. A run still RUNNING is kept, so that its end, when the worker reports it,
+     * still has a row to close; the definition and its schedule are untouched.
+     *
+     * @param applicationId the ID of the application
+     * @return how many runs were removed
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @throws de.jensvogt.euclid.exception.EuclidServiceException with status 404 for an unknown
+     * application
+     */
+    public ClearJobHistoryResponse clearJobHistory(String applicationId) throws IOException, InterruptedException {
+        JsonNode node = post("clear-job-history", applicationBody(applicationId));
+        return ClearJobHistoryResponse.builder().applicationId(textOrNull(node, "applicationId"))
+                .removed(node.path("removed").asLong(0)).build();
+    }
+
+    /**
+     * Removes one run from a JOB application's history, by the {@link JobRun#runId()}
+     * {@link #listJobRuns} reports - not by instance, which a failed job's retries share.
+     * <p>
+     * A run still running is refused, for the reason {@link #clearJobHistory} keeps one: its end
+     * would have no row to close. Delete it once it has ended.
+     *
+     * @param applicationId the ID of the application
+     * @param runId         the run to remove
+     * @return the run removed
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @throws de.jensvogt.euclid.exception.EuclidServiceException with status 404 for an unknown
+     * application or run, and 409 for a run that is still running
+     */
+    public DeleteJobRunResponse deleteJobRun(String applicationId, String runId) throws IOException, InterruptedException {
+        JsonNode node = post("delete-job-run", OBJECT_MAPPER.writeValueAsString(
+                Map.of("applicationId", applicationId, "runId", runId)));
+        return DeleteJobRunResponse.builder().applicationId(textOrNull(node, "applicationId"))
+                .runId(textOrNull(node, "runId")).deleted(node.path("deleted").asBoolean(false)).build();
+    }
+
+    /**
+     * Opens a live stream of an application's output: the last lines each instance wrote, then what
+     * it writes next, until the stream is closed - {@code euclid eap logs --follow}.
+     * <p>
+     * Every level arrives, whatever the application's log channel lets through to the log files.
+     * Instances on worker nodes are included, relayed by the gateway over the connection each node
+     * keeps open to it; one whose node is not connected is listed in the acknowledgement as not
+     * {@link LogTarget#available() available} and sends nothing.
+     * <p>
+     * The permission is EAP's own: showing an application's output shows at least as much as its
+     * definition, so it is administrator-only, and a refusal arrives as
+     * {@link ApplicationLogListener#onError} with status 403 rather than as an exception here - the
+     * gateway answers on the open socket, not on the handshake.
+     *
+     * @param request  the application, optionally one instance, and how much backlog
+     * @param listener receives the frames, on the websocket's reading thread
+     * @return the open stream; closing it ends the subscription
+     * @throws IOException if the websocket could not be opened, e.g. because the gateway has
+     *                     websockets disabled or refused the credentials
+     * @throws InterruptedException if interrupted while connecting
+     */
+    public ApplicationLogStream streamLogs(LogsSubscribeRequest request, ApplicationLogListener listener)
+            throws IOException, InterruptedException {
+        return streamLogs(request, listener, DEFAULT_LOG_TIMEOUT);
+    }
+
+    /**
+     * Opens a live stream of an application's output, as {@link #streamLogs(LogsSubscribeRequest,
+     * ApplicationLogListener)} does, with a handshake timeout of the caller's choosing.
+     *
+     * @param request        the application, optionally one instance, and how much backlog
+     * @param listener       receives the frames, on the websocket's reading thread
+     * @param connectTimeout how long the handshake may take
+     * @return the open stream; closing it ends the subscription
+     * @throws IOException if the websocket could not be opened
+     * @throws InterruptedException if interrupted while connecting
+     */
+    public ApplicationLogStream streamLogs(LogsSubscribeRequest request, ApplicationLogListener listener,
+                                           Duration connectTimeout) throws IOException, InterruptedException {
+        return ApplicationLogStream.open(httpClient.httpClient(), webSocketUri(), webSocketHeaders(), request,
+                listener, connectTimeout);
+    }
+
+    /**
+     * Collects the last lines each instance of an application wrote and returns them -
+     * {@code euclid eap logs} without {@code --follow}.
+     *
+     * @param request the application, optionally one instance, and how many lines per instance
+     * @return the lines, by instance, and the instances that could not be read
+     * @throws IOException if the websocket could not be opened, closed before the subscription was
+     *                     acknowledged, or went 30 seconds without a frame
+     * @throws InterruptedException if interrupted while waiting
+     * @throws de.jensvogt.euclid.exception.EuclidServiceException if the gateway refused the
+     * subscription: 403 for a caller who is not an administrator, 404 for an unknown application
+     * or instance
+     * @see #tailLogs(LogsSubscribeRequest, Duration)
+     */
+    public ApplicationLogsResponse tailLogs(LogsSubscribeRequest request) throws IOException, InterruptedException {
+        return tailLogs(request, DEFAULT_LOG_TIMEOUT);
+    }
+
+    /**
+     * Collects the last lines each instance of an application wrote and returns them, once every
+     * instance that can send a backlog has ended it.
+     * <p>
+     * The timeout is an idle timeout, as the CLI's is: it bounds the wait for each frame rather than
+     * the whole call, so a long backlog from many instances is not cut short, while a node that stops
+     * answering half-way through ends the call instead of hanging it. A connection the gateway closes
+     * after acknowledging returns what had arrived, as the CLI does.
+     *
+     * @param request     the application, optionally one instance, and how many lines per instance
+     * @param idleTimeout how long to wait for the handshake and for each frame
+     * @return the lines, by instance, and the instances that could not be read
+     * @throws IOException if the websocket could not be opened, closed before the subscription was
+     *                     acknowledged, or went {@code idleTimeout} without a frame
+     * @throws InterruptedException if interrupted while waiting
+     * @throws de.jensvogt.euclid.exception.EuclidServiceException if the gateway refused the
+     * subscription
+     */
+    public ApplicationLogsResponse tailLogs(LogsSubscribeRequest request, Duration idleTimeout)
+            throws IOException, InterruptedException {
+        BlockingQueue<Object> frames = new LinkedBlockingQueue<>();
+        ApplicationLogListener collector = new ApplicationLogListener() {
+            @Override
+            public void onAck(LogsAck ack) {
+                frames.add(ack);
+            }
+
+            @Override
+            public void onLog(LogBatch batch) {
+                frames.add(batch);
+            }
+
+            @Override
+            public void onLag(long dropped) {
+                frames.add(new LogLag(dropped));
+            }
+
+            @Override
+            public void onError(int status, String message) {
+                frames.add(new LogError(status, message));
+            }
+
+            @Override
+            public void onClosed(int statusCode, String reason) {
+                frames.add(new LogClosed(statusCode, reason));
+            }
+        };
+
+        try (ApplicationLogStream ignored = streamLogs(request, collector, idleTimeout)) {
+            LogsAck ack = null;
+            Set<String> awaiting = new HashSet<>();
+            List<LogBatch> batches = new ArrayList<>();
+            long dropped = 0;
+            while (true) {
+                Object frame = frames.poll(idleTimeout.toMillis(), TimeUnit.MILLISECONDS);
+                switch (frame) {
+                    case null -> throw new IOException("timed out waiting for the backlog of " + request.applicationId());
+                    case LogError error -> throw new EuclidServiceException(TARGET, "logs-subscribe",
+                            error.status(), error.message());
+                    case LogClosed closed -> {
+                        if (ack == null) {
+                            throw new IOException("the log stream closed before the subscription was acknowledged: "
+                                    + closed.statusCode() + " " + closed.reason());
+                        }
+                        return logsResponse(ack, batches, dropped);
+                    }
+                    case LogLag lag -> dropped += lag.dropped();
+                    case LogsAck received -> {
+                        ack = received;
+                        // Only the instances that can send a backlog are waited for; one on a node
+                        // that is not connected would never end it.
+                        for (LogTarget target : received.targets()) {
+                            if (target.available()) {
+                                awaiting.add(target.instanceId());
+                            }
+                        }
+                        if (awaiting.isEmpty()) {
+                            return logsResponse(ack, batches, dropped);
+                        }
+                    }
+                    case LogBatch batch -> {
+                        batches.add(batch);
+                        if (batch.backlogEnd()) {
+                            awaiting.remove(batch.instanceId());
+                            if (ack != null && awaiting.isEmpty()) {
+                                return logsResponse(ack, batches, dropped);
+                            }
+                        }
+                    }
+                    default -> {
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Builds the {@link ApplicationLogsResponse} {@link #tailLogs} returns.
+     *
+     * @param ack     the subscription's acknowledgement
+     * @param batches the batches collected
+     * @param dropped how many frames the gateway dropped
+     * @return the response
+     */
+    private static ApplicationLogsResponse logsResponse(LogsAck ack, List<LogBatch> batches, long dropped) {
+        return ApplicationLogsResponse.builder().applicationId(ack.applicationId()).targets(ack.targets())
+                .batches(List.copyOf(batches)).dropped(dropped).build();
+    }
+
+    /** A {@code lag} frame, queued for {@link #tailLogs}. */
+    private record LogLag(long dropped) {
+    }
+
+    /** An {@code error} frame, queued for {@link #tailLogs}. */
+    private record LogError(int status, String message) {
+    }
+
+    /** The end of the connection, queued for {@link #tailLogs}. */
+    private record LogClosed(int statusCode, String reason) {
     }
 
     /**
@@ -1147,6 +1439,25 @@ public final class EuclidEap implements TokenRefreshable, SigningSchemeSelectabl
     }
 
     /**
+     * Builds a {@link ListJobRunsResponse} from the list-job-runs answer.
+     *
+     * @param node the response JSON
+     * @return the parsed response
+     */
+    private static ListJobRunsResponse toListJobRunsResponse(JsonNode node) {
+        List<JobRun> runs = new ArrayList<>();
+        for (JsonNode run : node.path("runs")) {
+            runs.add(new JobRun(textOrNull(run, "runId"), textOrNull(run, "instanceId"), run.path("node").asText(""),
+                    run.path("host").asText(""), run.path("pid").asLong(-1), textOrNull(run, "state"),
+                    textOrNull(run, "startedAt"), emptyToNull(textOrNull(run, "endedAt")),
+                    run.path("elapsedMs").asLong(0), emptyToNull(textOrNull(run, "exit"))));
+        }
+        return ListJobRunsResponse.builder().applicationId(textOrNull(node, "applicationId"))
+                .type(ApplicationType.fromWireValue(textOrNull(node, "type")))
+                .runs(runs).total(node.path("total").asLong(runs.size())).build();
+    }
+
+    /**
      * Builds a {@link RestartApplicationResponse} from the restart-application answer.
      *
      * @param node the response JSON
@@ -1527,6 +1838,67 @@ public final class EuclidEap implements TokenRefreshable, SigningSchemeSelectabl
         } else {
             headers.put("Authorization", "Bearer " + token.get());
         }
+        return headers;
+    }
+
+    /**
+     * The gateway's websocket URI: the base URL with its scheme swapped, at {@code /}, which is
+     * where the CLI opens it. The account, region and namespace travel as headers, as on every
+     * other request; the query-string form the gateway also accepts exists for browsers, which
+     * cannot set headers on a websocket.
+     *
+     * @return the websocket URI
+     */
+    private URI webSocketUri() {
+        String wsUrl;
+        if (baseUrl.startsWith("https://")) {
+            wsUrl = "wss://" + baseUrl.substring("https://".length());
+        } else if (baseUrl.startsWith("http://")) {
+            wsUrl = "ws://" + baseUrl.substring("http://".length());
+        } else {
+            wsUrl = baseUrl;
+        }
+        return URI.create(wsUrl.endsWith("/") ? wsUrl : wsUrl + "/");
+    }
+
+    /**
+     * Builds the log stream's handshake headers: the same identity and scope every action call
+     * carries, authenticated the same way, but signed as the GET with no body the upgrade is.
+     * <p>
+     * The namespace matters more here than it does for the event stream: the gateway resolves the
+     * application named in a {@code logs-subscribe} in the namespace the session was opened in, so
+     * a handshake without one would look for the application in the wrong place.
+     *
+     * @return the handshake headers
+     */
+    private Map<String, String> webSocketHeaders() {
+        Map<String, String> headers = new LinkedHashMap<>();
+        if (region != null) {
+            headers.put("x-euclid-region", region);
+        }
+        if (accountId != null) {
+            headers.put("x-euclid-account-id", accountId);
+        }
+        if (userId != null) {
+            headers.put("x-euclid-user-id", userId);
+        }
+        if (nameSpace != null && !nameSpace.isEmpty()) {
+            headers.put("x-euclid-namespace", nameSpace);
+        }
+
+        if (accessKeyId != null && !accessKeyId.isEmpty() && secretAccessKey != null && !secretAccessKey.isEmpty()) {
+            SignableRequest signable = new SignableRequest("GET", "/");
+            headers.forEach(signable::header);
+            signable.header("host", hostHeader());
+            signable.header("x-euclid-target", WS_TARGET);
+            signable.header("x-euclid-action", WS_ACTION);
+            signable.body("");
+            signSignatureHeaders(signable, WS_TARGET, headers);
+        } else {
+            headers.put("Authorization", "Bearer " + token.get());
+        }
+        headers.put("x-euclid-target", WS_TARGET);
+        headers.put("x-euclid-action", WS_ACTION);
         return headers;
     }
 

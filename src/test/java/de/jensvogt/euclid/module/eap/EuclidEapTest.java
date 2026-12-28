@@ -7,6 +7,10 @@ import com.sun.net.httpserver.HttpServer;
 import de.jensvogt.euclid.auth.SigV4;
 import de.jensvogt.euclid.auth.SignableRequest;
 import de.jensvogt.euclid.dto.eap.ApplyInfrastructureResponse;
+import de.jensvogt.euclid.dto.eap.ClearJobHistoryResponse;
+import de.jensvogt.euclid.dto.eap.DeleteJobRunResponse;
+import de.jensvogt.euclid.dto.eap.ListJobRunsResponse;
+import de.jensvogt.euclid.dto.eap.model.JobRun;
 import de.jensvogt.euclid.dto.eap.AssignInstanceRequest;
 import de.jensvogt.euclid.dto.eap.AssignInstanceResponse;
 import de.jensvogt.euclid.dto.eap.CopyApplicationRequest;
@@ -1437,6 +1441,133 @@ class EuclidEapTest {
         newClient().listApplications("bill");
 
         assertFalse(received.get().body().contains("matchType"), received.get().body());
+    }
+
+    @Test
+    void listApplicationsCanNarrowToOneType() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"applications\":[]}");
+        });
+
+        newClient().listApplications(ListApplicationsRequest.builder().type(ApplicationType.JOB).build());
+
+        assertBodyContains(received.get().body(), "\"type\":\"JOB\"");
+    }
+
+    // A listing that names no type must not send one: the server would refuse an empty or null
+    // type as neither PROCESS nor JOB, and an older server would not know the field at all.
+    @Test
+    void listApplicationsSendsNoTypeUnlessOneIsAskedFor() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"applications\":[]}");
+        });
+
+        newClient().listApplications(new ListApplicationsRequest("bill", null));
+
+        assertFalse(received.get().body().contains("type"), received.get().body());
+    }
+
+    @Test
+    void listJobRunsSendsThePageAndParsesTheRuns() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"applicationId\":\"nightly-import\",\"type\":\"JOB\",\"total\":7,\"runs\":["
+                    + "{\"runId\":\"run-2\",\"instanceId\":\"nightly-import-0\",\"node\":\"worker-1\",\"host\":\"w1\","
+                    + "\"pid\":4711,\"state\":\"RUNNING\",\"startedAt\":\"2026-12-20T02:00:00Z\",\"elapsedMs\":1500},"
+                    + "{\"runId\":\"run-1\",\"instanceId\":\"nightly-import-0\",\"node\":\"\",\"host\":\"mgr\","
+                    + "\"pid\":4700,\"state\":\"CRASHED\",\"startedAt\":\"2026-12-19T02:00:00Z\","
+                    + "\"endedAt\":\"2026-12-19T02:05:00Z\",\"elapsedMs\":300000,\"exit\":\"exit code 1\"}]}");
+        });
+
+        ListJobRunsResponse response = newClient().listJobRuns("nightly-import", 2, 1);
+
+        assertEquals("list-job-runs", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"applicationId\":\"nightly-import\"", "\"pageSize\":2",
+                "\"pageIndex\":1");
+        assertEquals(ApplicationType.JOB, response.type());
+        assertEquals(7, response.total());
+        assertEquals(2, response.runs().size());
+
+        // A run still going has no end, and says so through running() rather than an empty string.
+        JobRun running = response.runs().get(0);
+        assertEquals("run-2", running.runId());
+        assertTrue(running.running());
+        assertNull(running.endedAt());
+        assertNull(running.exit());
+        assertEquals("worker-1", running.node());
+
+        JobRun crashed = response.runs().get(1);
+        assertFalse(crashed.running());
+        assertEquals("CRASHED", crashed.state());
+        assertEquals(300000, crashed.elapsedMs());
+        assertEquals("exit code 1", crashed.exit());
+        assertEquals("", crashed.node());
+    }
+
+    @Test
+    void listJobRunsDefaultsToTheFirstPageOfFifty() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"applicationId\":\"billing\",\"type\":\"PROCESS\",\"runs\":[],\"total\":0}");
+        });
+
+        ListJobRunsResponse response = newClient().listJobRuns("billing");
+
+        assertBodyContains(received.get().body(), "\"pageSize\":50", "\"pageIndex\":0");
+        // An empty history that says PROCESS means "not kept", not "never ran".
+        assertEquals(ApplicationType.PROCESS, response.type());
+        assertTrue(response.runs().isEmpty());
+    }
+
+    @Test
+    void clearJobHistoryReportsHowManyRunsWentAway() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"applicationId\":\"nightly-import\",\"removed\":12}");
+        });
+
+        ClearJobHistoryResponse response = newClient().clearJobHistory("nightly-import");
+
+        assertEquals("clear-job-history", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"applicationId\":\"nightly-import\"");
+        assertEquals("nightly-import", response.applicationId());
+        assertEquals(12, response.removed());
+    }
+
+    @Test
+    void deleteJobRunNamesTheRun() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"applicationId\":\"nightly-import\",\"runId\":\"run-1\",\"deleted\":true}");
+        });
+
+        DeleteJobRunResponse response = newClient().deleteJobRun("nightly-import", "run-1");
+
+        assertEquals("delete-job-run", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"applicationId\":\"nightly-import\"", "\"runId\":\"run-1\"");
+        assertEquals("run-1", response.runId());
+        assertTrue(response.deleted());
+    }
+
+    // A run still running is refused, so its end still has a row to close.
+    @Test
+    void deleteJobRunSurfacesTheConflictForARunningRun() throws Exception {
+        server = startServer(exchange -> sendResponse(exchange, 409,
+                "{\"error\":\"Job run run-2 is still running; it can be deleted once it has ended\"}"));
+
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newClient().deleteJobRun("nightly-import", "run-2"));
+
+        assertEquals(409, exception.statusCode());
+        assertEquals("delete-job-run", exception.action());
     }
 
     private static String nodeJson(boolean live, boolean drained) {
