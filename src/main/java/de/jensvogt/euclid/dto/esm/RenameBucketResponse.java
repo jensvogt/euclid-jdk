@@ -9,7 +9,8 @@ package de.jensvogt.euclid.dto.esm;
  * @param name          the bucket's new name
  * @param ern           the bucket's new ERN (Entity Resource Name)
  * @param objects       the number of objects repointed at the new ERN
- * @param subscriptions the number of subscriptions repointed at the new ERN
+ * @param subscriptions the number of subscriptions repointed at the new ERN: the bucket's own, and
+ *                      those of topics whose messages are stored in it
  * @param applications  the number of applications whose artifact bucket or resource list named the
  *                      bucket, repointed; 0 from a server that does not report it
  * @param grants        the number of grants whose resources named the bucket or objects in it,

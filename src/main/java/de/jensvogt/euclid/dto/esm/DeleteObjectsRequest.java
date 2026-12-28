@@ -25,13 +25,31 @@ import java.util.List;
  *               by object. Honoured for the prefix form only: deleting by key always announces.
  *               Sent as {@code "notify"}; named longer here because a record cannot have an
  *               accessor called {@code notify()}, which {@link Object} already declares
+ * @param matchType how {@code prefix} is matched: null for a key prefix, or {@code "regex"} for a
+ *               regular expression over the key - the same as list-objects. Applies to the prefix
+ *               form only: the server refuses a match type beside keys, and one with an empty prefix
  */
 // prefix and notify are left out when they say nothing, so a delete by key sends exactly what it
 // always sent and an older installation is not handed fields it has no meaning for.
 public record DeleteObjectsRequest(String ern, List<String> keys,
                                    @JsonInclude(JsonInclude.Include.NON_NULL) String prefix, boolean async,
                                    @JsonProperty("notify") @JsonInclude(JsonInclude.Include.NON_NULL)
-                                   Boolean notifySubscribers) {
+                                   Boolean notifySubscribers,
+                                   @JsonInclude(JsonInclude.Include.NON_NULL) String matchType) {
+
+    /**
+     * Creates a request that matches {@code prefix}, if any, as a key prefix.
+     *
+     * @param ern               see the record component of the same name
+     * @param keys              see the record component of the same name
+     * @param prefix            see the record component of the same name
+     * @param async             see the record component of the same name
+     * @param notifySubscribers see the record component of the same name
+     */
+    public DeleteObjectsRequest(String ern, List<String> keys, String prefix, boolean async,
+                                Boolean notifySubscribers) {
+        this(ern, keys, prefix, async, notifySubscribers, null);
+    }
 
     /**
      * Creates a new instance of the Builder for constructing a DeleteObjectsRequest object.
@@ -77,6 +95,11 @@ public record DeleteObjectsRequest(String ern, List<String> keys,
          * Whether the deletion is announced to the bucket's subscribers; null to announce.
          */
         private Boolean notifySubscribers;
+
+        /**
+         * How the prefix is matched; null for a key prefix.
+         */
+        private String matchType;
 
         /**
          * Sets the ERN of the bucket the objects are in.
@@ -134,12 +157,23 @@ public record DeleteObjectsRequest(String ern, List<String> keys,
         }
 
         /**
+         * Sets how the prefix is matched.
+         *
+         * @param matchType {@code "regex"} for a regular expression over the key; null for a key prefix
+         * @return the builder instance
+         */
+        public Builder matchType(String matchType) {
+            this.matchType = matchType;
+            return this;
+        }
+
+        /**
          * Builds and returns a new instance of DeleteObjectsRequest using the properties set on the Builder.
          *
          * @return a new DeleteObjectsRequest instance.
          */
         public DeleteObjectsRequest build() {
-            return new DeleteObjectsRequest(ern, keys, prefix, async, notifySubscribers);
+            return new DeleteObjectsRequest(ern, keys, prefix, async, notifySubscribers, matchType);
         }
     }
 }
