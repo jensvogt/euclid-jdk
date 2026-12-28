@@ -10,8 +10,10 @@ import de.jensvogt.euclid.dto.com.Variant;
 import de.jensvogt.euclid.dto.ens.CreateTopicResponse;
 import de.jensvogt.euclid.dto.ens.GetMessageAttributeResponse;
 import de.jensvogt.euclid.dto.ens.GetMessageCountResponse;
+import de.jensvogt.euclid.dto.ens.GetTopicCountResponse;
 import de.jensvogt.euclid.dto.ens.GetTopicErnResponse;
 import de.jensvogt.euclid.dto.ens.GetTopicMetadataResponse;
+import de.jensvogt.euclid.dto.ens.ListEmailsResponse;
 import de.jensvogt.euclid.dto.ens.ListMessagesResponse;
 import de.jensvogt.euclid.dto.ens.ListSubscriptionsResponse;
 import de.jensvogt.euclid.dto.ens.ListTopicsResponse;
@@ -25,7 +27,9 @@ import de.jensvogt.euclid.dto.ens.ResendMessagesResponse;
 import de.jensvogt.euclid.dto.ens.TopicStatusResponse;
 import de.jensvogt.euclid.dto.ens.UpdateMessageBodyResponse;
 import de.jensvogt.euclid.dto.ens.model.Topic;
+import de.jensvogt.euclid.dto.ens.model.Email;
 import de.jensvogt.euclid.dto.ens.model.Message;
+import de.jensvogt.euclid.dto.ens.model.Subscription;
 import de.jensvogt.euclid.exception.EuclidServiceException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -563,6 +567,185 @@ class EuclidEnsTest {
     }
 
     @Test
+    void subscribeWithoutFilterSendsAnEmptyOneSoAnExistingFilterIsKept() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"sub-ern\"}");
+        });
+
+        newClient().subscribe("topic-ern", "queue-ern");
+
+        assertBodyContains(received.get().body(), "\"filter\":{}");
+    }
+
+    @Test
+    void subscribeEmailWithFilterUppercasesTypeAndParsesStatusAndFilter() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"sub-ern\",\"sourceErn\":\"topic-ern\",\"type\":\"EMAIL\","
+                    + "\"targetErn\":\"ops@example.com\",\"status\":\"ACTIVE\",\"filter\":{\"source\":\"shop|web\"}}");
+        });
+
+        SubscribeResponse response = newClient().subscribe("topic-ern", "email", "ops@example.com",
+                Map.of("source", "shop|web"));
+
+        assertEquals("subscribe", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"type\":\"EMAIL\"", "\"targetErn\":\"ops@example.com\"",
+                "\"filter\":{\"source\":\"shop|web\"}");
+        assertEquals("ACTIVE", response.status());
+        assertEquals(Map.of("source", "shop|web"), response.filter());
+    }
+
+    @Test
+    void subscribeBucketSendsEsmType() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"sub-ern\",\"type\":\"ESM\"}");
+        });
+
+        newClient().subscribe("topic-ern", "ESM", "ern:esm:eu-central-1:000000000000:default:bucket:archive");
+
+        assertBodyContains(received.get().body(), "\"type\":\"ESM\"",
+                "\"targetErn\":\"ern:esm:eu-central-1:000000000000:default:bucket:archive\"");
+    }
+
+    @Test
+    void setSubscriptionStatusSendsErnAndStatusAndParsesSubscription() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"sub-ern\",\"sourceErn\":\"topic-ern\",\"type\":\"SQS\","
+                    + "\"targetErn\":\"queue-ern\",\"status\":\"INACTIVE\",\"filter\":{}}");
+        });
+
+        Subscription subscription = newClient().setSubscriptionStatus("sub-ern", "INACTIVE");
+
+        assertEquals("ens", received.get().header("x-euclid-target"));
+        assertEquals("set-subscription-status", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"ern\":\"sub-ern\"", "\"status\":\"INACTIVE\"");
+        assertEquals("INACTIVE", subscription.status());
+        assertTrue(subscription.filter().isEmpty());
+    }
+
+    @Test
+    void setSubscriptionFilterSendsFilterAndParsesSubscription() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"sub-ern\",\"status\":\"ACTIVE\","
+                    + "\"filter\":{\"region\":\"eu-.*\"}}");
+        });
+
+        Subscription subscription = newClient().setSubscriptionFilter("sub-ern", Map.of("region", "eu-.*"));
+
+        assertEquals("set-subscription-filter", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"ern\":\"sub-ern\"", "\"filter\":{\"region\":\"eu-.*\"}");
+        assertEquals("eu-.*", subscription.filter().get("region"));
+    }
+
+    @Test
+    void setSubscriptionFilterWithNullSendsEmptyFilterToRemoveIt() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"sub-ern\"}");
+        });
+
+        newClient().setSubscriptionFilter("sub-ern", null);
+
+        assertBodyContains(received.get().body(), "\"filter\":{}");
+    }
+
+    @Test
+    void listEmailsSendsTopicStatusAndLimitAndParsesEmails() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"emails\":[{\"emailId\":\"e-1\",\"messageId\":\"m-1\","
+                    + "\"subscriptionErn\":\"sub-ern\",\"recipient\":\"ops@example.com\",\"subject\":\"orders\","
+                    + "\"status\":\"FAILED\",\"attempts\":5,\"lastError\":\"550 no such user\","
+                    + "\"created\":\"2026-12-27T10:00:00Z\",\"expireAt\":\"2027-01-03T10:00:00Z\"}],\"total\":1}");
+        });
+
+        ListEmailsResponse response = newClient().listEmails("topic-ern", "FAILED", 10);
+
+        assertEquals("list-emails", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"topicErn\":\"topic-ern\"", "\"status\":\"FAILED\"",
+                "\"limit\":10");
+        assertEquals(1, response.total());
+        Email email = response.emails().getFirst();
+        assertEquals("e-1", email.emailId());
+        assertEquals(5, email.attempts());
+        assertEquals("550 no such user", email.lastError());
+        assertEquals("2027-01-03T10:00:00Z", email.expireAt());
+        assertNull(email.nextAttemptAt());
+    }
+
+    @Test
+    void listEmailsWithoutStatusLeavesItOut() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"emails\":[],\"total\":0}");
+        });
+
+        ListEmailsResponse response = newClient().listEmails("topic-ern");
+
+        assertFalse(received.get().body().contains("\"status\""));
+        assertBodyContains(received.get().body(), "\"limit\":100");
+        assertTrue(response.emails().isEmpty());
+    }
+
+    @Test
+    void getTopicCountAsksListTopicsForOnePageAndEchoesRegex() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"topics\":[{\"name\":\"orders\"}],\"total\":42}");
+        });
+
+        GetTopicCountResponse response = newClient().getTopicCount("^ord", "regex");
+
+        assertEquals("list-topics", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"prefix\":\"^ord\"", "\"matchType\":\"regex\"",
+                "\"pageSize\":1", "\"pageIndex\":0");
+        assertEquals(42, response.count());
+        assertEquals("^ord", response.prefix());
+        assertEquals("regex", response.matchType());
+    }
+
+    @Test
+    void getTopicCountWithoutFilterEchoesNothing() throws Exception {
+        server = startServer(exchange -> sendResponse(exchange, 200, "{\"topics\":[],\"total\":3}"));
+
+        GetTopicCountResponse response = newClient().getTopicCount();
+
+        assertEquals(3, response.count());
+        assertNull(response.prefix());
+        assertNull(response.matchType());
+    }
+
+    @Test
+    void getTopicCountWithPrefixDefaultsMatchTypeToPrefix() throws Exception {
+        server = startServer(exchange -> sendResponse(exchange, 200, "{\"total\":2}"));
+
+        GetTopicCountResponse response = newClient().getTopicCount("ord");
+
+        assertEquals("prefix", response.matchType());
+        assertEquals(2, response.count());
+    }
+
+    @Test
+    void getTopicCountWithoutTotalFails() throws Exception {
+        server = startServer(exchange -> sendResponse(exchange, 200, "{\"topics\":[]}"));
+
+        assertThrows(IOException.class, () -> newClient().getTopicCount());
+    }
+
+    @Test
     void unsubscribeSendsErn() throws Exception {
         AtomicReference<SignableRequest> received = new AtomicReference<>();
         server = startServer(exchange -> {
@@ -583,7 +766,7 @@ class EuclidEnsTest {
             received.set(captureRequest(exchange));
             sendResponse(exchange, 200, "{\"subscriptions\":[{\"ern\":\"sub-ern\",\"sourceErn\":\"topic-ern\","
                     + "\"type\":\"SQS\",\"targetErn\":\"queue-ern\",\"created\":\"2026-01-01\","
-                    + "\"modified\":\"2026-01-02\"}],\"total\":1}");
+                    + "\"modified\":\"2026-01-02\",\"status\":\"ACTIVE\",\"filter\":{\"source\":\"shop\"}}],\"total\":1}");
         });
 
         ListSubscriptionsResponse response = newClient().listSubscriptions("topic-ern");
@@ -592,6 +775,9 @@ class EuclidEnsTest {
         assertBodyContains(received.get().body(), "\"topicErn\":\"topic-ern\"");
         assertEquals(1, response.total());
         assertEquals("sub-ern", response.subscriptions().getFirst().ern());
+        assertEquals("ACTIVE", response.subscriptions().getFirst().status());
+        assertEquals("shop", response.subscriptions().getFirst().filter().get("source"));
+        assertEquals("2026-01-02", response.subscriptions().getFirst().modified());
     }
 
     @Test
