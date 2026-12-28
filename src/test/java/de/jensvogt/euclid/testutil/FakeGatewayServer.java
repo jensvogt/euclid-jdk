@@ -19,8 +19,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 
@@ -50,6 +52,7 @@ public final class FakeGatewayServer implements AutoCloseable {
     private final CopyOnWriteArrayList<Socket> wsSockets = new CopyOnWriteArrayList<>();
     private final Map<Socket, List<Subscription>> subscriptionsBySocket = new ConcurrentHashMap<>();
     private final CountDownLatch handshakeLatch = new CountDownLatch(1);
+    private final BlockingQueue<JsonNode> otherClientFrames = new LinkedBlockingQueue<>();
     private volatile boolean closed;
 
     /**
@@ -146,6 +149,23 @@ public final class FakeGatewayServer implements AutoCloseable {
         for (Socket socket : wsSockets) {
             writeFrame(socket, json);
         }
+    }
+
+    /**
+     * Blocks until the client sends a frame other than subscribe/unsubscribe - which this fake
+     * answers itself - and returns it, so a test can check what was asked for (a
+     * {@code logs-subscribe}, say) and answer it with {@link #sendRawFrame}.
+     *
+     * @param timeoutSeconds the maximum time to wait
+     * @return the frame, parsed
+     * @throws InterruptedException if the thread is interrupted while waiting
+     */
+    public JsonNode awaitClientFrame(long timeoutSeconds) throws InterruptedException {
+        JsonNode frame = otherClientFrames.poll(timeoutSeconds, TimeUnit.SECONDS);
+        if (frame == null) {
+            throw new AssertionError("no client frame received within " + timeoutSeconds + "s");
+        }
+        return frame;
     }
 
     /**
@@ -282,6 +302,7 @@ public final class FakeGatewayServer implements AutoCloseable {
         String type = node.path("type").asText(null);
         String id = node.path("id").asText(null);
         if (!"subscribe".equals(type) && !"unsubscribe".equals(type)) {
+            otherClientFrames.add(node);
             return;
         }
         String topic = node.path("topic").asText(null);

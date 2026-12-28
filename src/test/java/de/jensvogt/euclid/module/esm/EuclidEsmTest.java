@@ -2585,6 +2585,211 @@ class EuclidEsmTest {
         assertEquals(0, response.asked());
     }
 
+    @Test
+    void getObjectCountWithARegexCountsAndEchoesTheFilter() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"bucket-ern\",\"prefix\":\"\\\\.xml$\",\"includeDirectories\":true,"
+                    + "\"count\":4,\"matchType\":\"regex\",\"source\":\"count\"}");
+        });
+
+        GetObjectCountResponse response = newClient().getObjectCount("bucket-ern", "\\.xml$", "regex", true);
+
+        assertEquals("count-objects", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"ern\":\"bucket-ern\"", "\"prefix\":\"\\\\.xml$\"",
+                "\"matchType\":\"regex\"", "\"includeDirectories\":true");
+        assertEquals(4, response.count());
+        assertEquals("\\.xml$", response.prefix());
+        assertEquals("regex", response.matchType());
+        assertEquals("count", response.source());
+        assertTrue(response.includeDirectories());
+    }
+
+    @Test
+    void getObjectCountUnderAPrefixLeavesOutTheMatchType() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"bucket-ern\",\"prefix\":\"in/\",\"includeDirectories\":false,"
+                    + "\"count\":3,\"source\":\"count\"}");
+        });
+
+        GetObjectCountResponse response = newClient().getObjectCount("bucket-ern", "in/", null, false);
+
+        assertFalse(received.get().body().contains("matchType"));
+        assertEquals("in/", response.prefix());
+        assertEquals(3, response.count());
+    }
+
+    @Test
+    void getObjectCountRefusesARegexCountFromAServerThatDoesNotEchoIt() throws Exception {
+        server = startServer(exchange -> sendResponse(exchange, 200,
+                "{\"ern\":\"bucket-ern\",\"prefix\":\"^in/\",\"includeDirectories\":false,\"count\":0}"));
+
+        assertThrows(EuclidServiceException.class,
+                () -> newClient().getObjectCount("bucket-ern", "^in/", "regex", false));
+    }
+
+    @Test
+    void purgeBucketByRegexSendsTheExpressionAsPrefixWithARegexMatchType() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"bucket-ern\",\"count\":2}");
+        });
+
+        PurgeBucketResponse response = newClient().purgeBucketByRegex("bucket-ern", "\\.tmp$", false);
+
+        assertEquals("purge-bucket", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"prefix\":\"\\\\.tmp$\"", "\"matchType\":\"regex\"",
+                "\"async\":false");
+        assertFalse(received.get().body().contains("notify"));
+        assertEquals(2, response.count());
+    }
+
+    @Test
+    void purgeBucketByPrefixSendsNoMatchType() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"bucket-ern\",\"count\":2}");
+        });
+
+        newClient().purgeBucket("bucket-ern", "tmp/", "prefix", false, true);
+
+        assertFalse(received.get().body().contains("matchType"),
+                "a plain prefix sends what it always sent: the server reads an absent matchType as prefix");
+    }
+
+    /**
+     * To the server an empty text means the whole bucket, so a pattern that arrived empty is refused
+     * before anything is sent rather than turned into deleting or re-announcing everything.
+     */
+    @Test
+    void bulkActionsRefuseAnEmptyPatternWithoutSendingAnything() throws Exception {
+        AtomicInteger requests = new AtomicInteger();
+        server = startServer(exchange -> {
+            requests.incrementAndGet();
+            sendResponse(exchange, 200, "{}");
+        });
+        EuclidEsm esm = newClient();
+
+        assertThrows(IllegalArgumentException.class, () -> esm.purgeBucketByRegex("bucket-ern", "", false));
+        assertThrows(IllegalArgumentException.class, () -> esm.purgeBucket("bucket-ern", "", "regex", false, true));
+        assertThrows(IllegalArgumentException.class, () -> esm.deleteObjectsByRegex("bucket-ern", null, false, true));
+        assertThrows(IllegalArgumentException.class,
+                () -> esm.deleteObjectsByPrefix("bucket-ern", "", "regex", false, true));
+        assertThrows(IllegalArgumentException.class, () -> esm.touchObjectByRegex("bucket-ern", "", false));
+        assertThrows(IllegalArgumentException.class, () -> esm.touchObject("bucket-ern", null, "regex", false));
+        assertThrows(IllegalArgumentException.class,
+                () -> esm.downloadBucketByRegex("bucket-ern", Path.of("unused"), ""));
+        assertEquals(0, requests.get());
+    }
+
+    @Test
+    void deleteObjectsByRegexSendsAMatchTypeAndReadsItBack() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 202, "{\"ern\":\"bucket-ern\",\"prefix\":\"^USER123/.*_wk29_\","
+                    + "\"matchType\":\"regex\",\"async\":true,\"jobId\":\"job-2\",\"objects\":12}");
+        });
+
+        DeleteObjectsResponse response = newClient().deleteObjectsByRegex("bucket-ern", "^USER123/.*_wk29_", true, false);
+
+        assertEquals("delete-objects", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"prefix\":\"^USER123/.*_wk29_\"", "\"matchType\":\"regex\"",
+                "\"async\":true", "\"notify\":false");
+        assertFalse(received.get().body().contains("\"keys\":[\""), "a delete by pattern names no keys");
+        assertEquals("regex", response.matchType());
+        assertEquals("job-2", response.jobId());
+        assertEquals(12, response.objects());
+    }
+
+    @Test
+    void deleteObjectsByPrefixLeavesOutAnUnsetMatchType() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"bucket-ern\",\"prefix\":\"staging/\",\"matchType\":\"\",\"objects\":1}");
+        });
+
+        DeleteObjectsResponse response = newClient().deleteObjectsByPrefix("bucket-ern", "staging/", false, true);
+
+        assertFalse(received.get().body().contains("matchType"));
+        assertEquals("", response.matchType());
+    }
+
+    @Test
+    void touchObjectByRegexSendsAMatchTypeAndReadsItBack() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"bucket-ern\",\"bucketName\":\"inbox\","
+                    + "\"prefix\":\"\\\\.xml$\",\"matchType\":\"regex\",\"objects\":6}");
+        });
+
+        TouchObjectResponse response = newClient().touchObjectByRegex("bucket-ern", "\\.xml$", false);
+
+        assertEquals("touch-object", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"prefix\":\"\\\\.xml$\"", "\"matchType\":\"regex\"", "\"async\":false");
+        assertEquals("regex", response.matchType());
+        assertEquals(6, response.objects());
+    }
+
+    @Test
+    void touchObjectByPrefixLeavesOutTheMatchType() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"ern\":\"bucket-ern\",\"bucketName\":\"inbox\",\"prefix\":\"2026/\",\"objects\":1}");
+        });
+
+        TouchObjectResponse response = newClient().touchObject("bucket-ern", "2026/", false);
+
+        assertFalse(received.get().body().contains("matchType"));
+        assertNull(response.matchType());
+    }
+
+    @Test
+    void downloadBucketByRegexListsWithARegexAndKeepsTheWholeKey(@TempDir Path tempDir) throws Exception {
+        AtomicReference<String> listBody = new AtomicReference<>();
+        server = startServer(exchange -> {
+            String action = exchange.getRequestHeaders().getFirst("x-euclid-action");
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if ("list-objects".equals(action)) {
+                listBody.set(body);
+                sendResponse(exchange, 200, objectListing("a/x.xml", "b/deep/x.xml"));
+                return;
+            }
+            String key = exchange.getRequestHeaders().getFirst("x-euclid-key");
+            sendBinaryResponse(exchange, 200, key.getBytes(StandardCharsets.UTF_8));
+        });
+
+        List<Path> written = newClient().downloadBucketByRegex("bucket-ern", tempDir, "\\.xml$");
+
+        assertBodyContains(listBody.get(), "\"prefix\":\"\\\\.xml$\"", "\"matchType\":\"regex\"");
+        assertEquals(2, written.size(), "every match is downloaded, however deeply nested");
+        assertEquals("a/x.xml", Files.readString(tempDir.resolve("a/x.xml")));
+        assertEquals("b/deep/x.xml", Files.readString(tempDir.resolve("b/deep/x.xml")),
+                "two matches in different directories keep their own paths");
+    }
+
+    @Test
+    void downloadBucketByPrefixSendsNoMatchType(@TempDir Path tempDir) throws Exception {
+        AtomicReference<String> listBody = new AtomicReference<>();
+        server = startServer(exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            listBody.set(body);
+            sendResponse(exchange, 200, objectListing());
+        });
+
+        newClient().downloadBucket("bucket-ern", tempDir, "in/", false);
+
+        assertFalse(listBody.get().contains("matchType"));
+    }
+
     private static void assertBodyContains(String body, String... fragments) {
         for (String fragment : fragments) {
             assertTrue(body.contains(fragment), "expected body to contain " + fragment + " but was " + body);

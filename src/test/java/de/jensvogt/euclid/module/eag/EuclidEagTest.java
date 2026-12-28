@@ -6,7 +6,9 @@ import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import de.jensvogt.euclid.auth.SigV4;
 import de.jensvogt.euclid.auth.SignableRequest;
+import de.jensvogt.euclid.dto.eag.AllowedSourcesResponse;
 import de.jensvogt.euclid.dto.eag.CreateRouteRequest;
+import de.jensvogt.euclid.dto.eag.GetRouteCountResponse;
 import de.jensvogt.euclid.dto.eag.ListListenersResponse;
 import de.jensvogt.euclid.dto.eag.ListRoutesRequest;
 import de.jensvogt.euclid.dto.eag.UpdateRouteRequest;
@@ -288,17 +290,17 @@ class EuclidEagTest {
     }
 
     @Test
-    void listRoutesFiltersByPathPrefix() throws Exception {
+    void listRoutesFiltersByRouteIdPrefix() throws Exception {
         AtomicReference<SignableRequest> received = new AtomicReference<>();
         server = startServer(exchange -> {
             received.set(captureRequest(exchange));
             sendResponse(exchange, 200, "{\"routes\":[" + routeJson() + "," + moduleRouteJson() + "]}");
         });
 
-        List<Route> routes = newClient().listRoutes("/supp");
+        List<Route> routes = newClient().listRoutes("supp");
 
         assertEquals("list-routes", received.get().header("x-euclid-action"));
-        assertBodyContains(received.get().body(), "\"prefix\":\"/supp\"");
+        assertBodyContains(received.get().body(), "\"prefix\":\"supp\"");
         assertEquals(2, routes.size());
         assertEquals("suppliers", routes.getFirst().routeId());
         assertTrue(routes.get(1).isModuleRoute());
@@ -584,6 +586,228 @@ class EuclidEagTest {
         assertNotNull(route.upload());
         assertTrue(route.upload().contentTypes().isEmpty());
         assertEquals(0, route.timeout(), "no timeout means the gateway's default");
+        assertTrue(route.allowedSources().isEmpty(), "a route stored before allow-lists existed is open");
+        assertFalse(route.isSourceRestricted());
+    }
+
+    @Test
+    void aRouteReadsItsAllowedSources() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 200, routeJson());
+        });
+
+        Route route = newClient().getRoute("suppliers");
+
+        assertEquals(List.of("10.0.0.0/8", "192.168.1.7/32"), route.allowedSources());
+        assertTrue(route.isSourceRestricted());
+    }
+
+    @Test
+    void createRouteSendsTheAllowedSources() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, routeJson());
+        });
+
+        newClient().createRoute(CreateRouteRequest.builder().routeId("suppliers").path("/suppliers")
+                .applicationId("supplier-api").allowedSources(List.of("10.0.0.0/8", "2001:db8::/32")).build());
+
+        assertBodyContains(received.get().body(), "\"allowedSources\":[\"10.0.0.0/8\",\"2001:db8::/32\"]");
+    }
+
+    // An omitted list leaves the route open on create and untouched on update; an empty one on
+    // update opens it again. Both have to survive serialization as what they are.
+    @Test
+    void routeRequestsOmitUnsetAllowedSources() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, routeJson());
+        });
+
+        newClient().createRoute("suppliers", "/suppliers", "supplier-api");
+        assertFalse(received.get().body().contains("allowedSources"), received.get().body());
+
+        newClient().setRouteActive("suppliers", false);
+        assertFalse(received.get().body().contains("allowedSources"), received.get().body());
+    }
+
+    @Test
+    void updateRouteSendsAnEmptyAllowedSourcesListToOpenTheRoute() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, routeJson());
+        });
+
+        newClient().updateRoute(UpdateRouteRequest.builder().routeId("suppliers").allowedSources(List.of()).build());
+
+        assertBodyContains(received.get().body(), "\"routeId\":\"suppliers\"", "\"allowedSources\":[]");
+    }
+
+    @Test
+    void getRouteCountSendsNoFilterAndReadsTheCount() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"count\":7}");
+        });
+
+        GetRouteCountResponse response = newClient().getRouteCount();
+
+        assertEquals("get-route-count", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"prefix\":\"\"");
+        assertFalse(received.get().body().contains("matchType"), received.get().body());
+        assertEquals(7, response.count());
+        assertNull(response.prefix());
+        assertNull(response.matchType());
+    }
+
+    @Test
+    void getRouteCountSendsThePrefixAndReadsTheEchoedFilter() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"prefix\":\"^orders\",\"matchType\":\"regex\",\"count\":2}");
+        });
+
+        GetRouteCountResponse response = newClient().getRouteCount("^orders", "regex");
+
+        assertBodyContains(received.get().body(), "\"prefix\":\"^orders\"", "\"matchType\":\"regex\"");
+        assertEquals(2, response.count());
+        assertEquals("^orders", response.prefix());
+        assertEquals("regex", response.matchType());
+    }
+
+    @Test
+    void getRouteCountSurfacesAnInvalidMatchType() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 400, "{\"error\":\"unknown matchType\"}");
+        });
+
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newClient().getRouteCount("x", "sideways"));
+
+        assertEquals(400, exception.statusCode());
+    }
+
+    @Test
+    void listAllowedSourcesSendsTheRouteIdAndReadsTheList() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"routeId\":\"suppliers\",\"allowedSources\":[\"10.0.0.0/8\"],"
+                    + "\"count\":1,\"restricted\":true}");
+        });
+
+        AllowedSourcesResponse response = newClient().listAllowedSources("suppliers");
+
+        assertEquals("list-allowed-sources", received.get().header("x-euclid-action"));
+        assertEquals("{\"routeId\":\"suppliers\"}", received.get().body());
+        assertEquals("suppliers", response.routeId());
+        assertEquals(List.of("10.0.0.0/8"), response.allowedSources());
+        assertEquals(1, response.count());
+        assertTrue(response.restricted());
+        assertTrue(response.added().isEmpty());
+        assertTrue(response.removed().isEmpty());
+    }
+
+    // An empty list is a route open to everybody, not closed to all - restricted says which.
+    @Test
+    void listAllowedSourcesReadsAnOpenRoute() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 200, "{\"routeId\":\"suppliers\",\"allowedSources\":[],\"count\":0,"
+                    + "\"restricted\":false}");
+        });
+
+        AllowedSourcesResponse response = newClient().listAllowedSources("suppliers");
+
+        assertTrue(response.allowedSources().isEmpty());
+        assertFalse(response.restricted());
+    }
+
+    @Test
+    void addAllowedSourcesSendsTheSourcesAndReadsWhatWasAdded() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"routeId\":\"suppliers\",\"allowedSources\":[\"10.0.0.0/8\","
+                    + "\"192.168.1.7/32\"],\"count\":2,\"restricted\":true,\"added\":[\"192.168.1.7/32\"]}");
+        });
+
+        AllowedSourcesResponse response = newClient().addAllowedSources("suppliers",
+                List.of("10.0.0.0/8", "192.168.1.7"));
+
+        assertEquals("add-allowed-source", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"routeId\":\"suppliers\"",
+                "\"sources\":[\"10.0.0.0/8\",\"192.168.1.7\"]");
+        assertFalse(received.get().body().contains("open"), "add-allowed-source never sends open: "
+                + received.get().body());
+        assertEquals(2, response.count());
+        assertEquals(List.of("192.168.1.7/32"), response.added());
+    }
+
+    @Test
+    void addAllowedSourcesSurfacesAnEntryThatIsNotANetwork() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 400, "{\"error\":\"sources: not an IP address or network: nonsense\"}");
+        });
+
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newClient().addAllowedSources("suppliers", List.of("nonsense")));
+
+        assertEquals(400, exception.statusCode());
+    }
+
+    @Test
+    void removeAllowedSourcesDoesNotAskToOpenTheRouteByDefault() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"routeId\":\"suppliers\",\"allowedSources\":[\"10.0.0.0/8\"],"
+                    + "\"count\":1,\"restricted\":true,\"removed\":[\"192.168.1.7\"]}");
+        });
+
+        AllowedSourcesResponse response = newClient().removeAllowedSources("suppliers", List.of("192.168.1.7"));
+
+        assertEquals("remove-allowed-source", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"routeId\":\"suppliers\"", "\"sources\":[\"192.168.1.7\"]");
+        assertFalse(received.get().body().contains("open"), received.get().body());
+        assertEquals(List.of("192.168.1.7"), response.removed());
+        assertEquals(List.of("10.0.0.0/8"), response.allowedSources());
+    }
+
+    @Test
+    void removeAllowedSourcesCanOpenTheRoute() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"routeId\":\"suppliers\",\"allowedSources\":[],\"count\":0,"
+                    + "\"restricted\":false,\"removed\":[\"10.0.0.0/8\"]}");
+        });
+
+        AllowedSourcesResponse response = newClient().removeAllowedSources("suppliers", List.of("10.0.0.0/8"), true);
+
+        assertBodyContains(received.get().body(), "\"open\":true");
+        assertFalse(response.restricted());
+    }
+
+    @Test
+    void removeAllowedSourcesSurfacesRemovingTheLastEntry() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 409, "{\"error\":\"Removing the last allowed source would open route suppliers\"}");
+        });
+
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newClient().removeAllowedSources("suppliers", List.of("10.0.0.0/8")));
+
+        assertEquals(409, exception.statusCode());
     }
 
     private static String routeJson() {
@@ -592,7 +816,8 @@ class EuclidEagTest {
                 + "\"applicationId\":\"supplier-api\",\"moduleTarget\":\"\",\"moduleAction\":\"\","
                 + "\"type\":\"PROXY\",\"upload\":{\"bucket\":\"\",\"keyPrefix\":\"\",\"maxBytes\":0,\"partSize\":0,"
                 + "\"contentTypes\":[]},\"timeout\":300,"
-                + "\"methods\":[\"GET\",\"POST\"],\"authentication\":\"EUCLID\",\"active\":true,"
+                + "\"methods\":[\"GET\",\"POST\"],\"allowedSources\":[\"10.0.0.0/8\",\"192.168.1.7/32\"],"
+                + "\"authentication\":\"EUCLID\",\"active\":true,"
                 + "\"created\":\"2026-01-01\",\"modified\":\"2026-01-02\"}";
     }
 

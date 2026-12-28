@@ -10,6 +10,10 @@ import de.jensvogt.euclid.auth.SigV4;
 import de.jensvogt.euclid.auth.SignableRequest;
 import de.jensvogt.euclid.dto.emm.CreateBackupResponse;
 import de.jensvogt.euclid.dto.emm.ExportRequest;
+import de.jensvogt.euclid.dto.emm.GetInstancesResponse;
+import de.jensvogt.euclid.dto.emm.GetLogLevelResponse;
+import de.jensvogt.euclid.dto.emm.GetServerVersionResponse;
+import de.jensvogt.euclid.dto.emm.GetThreadsResponse;
 import de.jensvogt.euclid.dto.emm.ImportRequest;
 import de.jensvogt.euclid.dto.emm.ImportResponse;
 import de.jensvogt.euclid.dto.emm.ListBackupsResponse;
@@ -188,6 +192,111 @@ class EuclidEmmTest {
         newClient().setLogLevel("esm", "default");
 
         assertEquals("{\"name\":\"esm\",\"level\":\"\"}", received.get().body());
+    }
+
+    @Test
+    void getServerVersionSendsAnEmptyBodyAndParsesTheVersion() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"version\":\"2.6.13\"}");
+        });
+
+        GetServerVersionResponse response = newClient().getServerVersion();
+
+        assertEquals("get-server-version", received.get().header("x-euclid-action"));
+        assertEquals("{}", received.get().body());
+        assertEquals("2.6.13", response.version());
+    }
+
+    @Test
+    void getInstancesSendsTheNameAndParsesLimitsAndSources() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"name\":\"esm\",\"minInstances\":1,\"maxInstances\":6,"
+                    + "\"minInstancesSource\":\"configuration\",\"maxInstancesSource\":\"set-instances\","
+                    + "\"runningInstances\":2}");
+        });
+
+        GetInstancesResponse response = newClient().getInstances("esm");
+
+        assertEquals("get-instances", received.get().header("x-euclid-action"));
+        assertEquals("{\"name\":\"esm\"}", received.get().body());
+        assertEquals("esm", response.name());
+        assertEquals(1, response.minInstances());
+        assertEquals(6, response.maxInstances());
+        assertEquals("configuration", response.minInstancesSource());
+        assertEquals("set-instances", response.maxInstancesSource());
+        assertEquals(2, response.runningInstances());
+    }
+
+    @Test
+    void getInstancesSurfacesAnUnknownModule() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 404, "{\"error\":\"Module not found, name: nope\"}");
+        });
+
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newClient().getInstances("nope"));
+
+        assertEquals("get-instances", exception.action());
+        assertEquals(404, exception.statusCode());
+    }
+
+    @Test
+    void getThreadsSendsTheNameAndParsesTheCount() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200,
+                    "{\"name\":\"eqs\",\"threads\":16,\"source\":\"set-threads\",\"runningInstances\":3}");
+        });
+
+        GetThreadsResponse response = newClient().getThreads("eqs");
+
+        assertEquals("get-threads", received.get().header("x-euclid-action"));
+        assertEquals("{\"name\":\"eqs\"}", received.get().body());
+        assertEquals(16L, response.threads());
+        assertEquals("set-threads", response.source());
+        assertEquals(3, response.runningInstances());
+    }
+
+    // Neither set-threads nor the configuration says anything: the module's compiled-in default is
+    // not known outside it, and the server answers null rather than a guess.
+    @Test
+    void getThreadsKeepsAnUnknownModuleDefaultAsNull() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 200,
+                    "{\"name\":\"esm\",\"threads\":null,\"source\":\"module default\",\"runningInstances\":1}");
+        });
+
+        GetThreadsResponse response = newClient().getThreads("esm");
+
+        assertNull(response.threads());
+        assertEquals("module default", response.source());
+    }
+
+    @Test
+    void getLogLevelSendsTheNameAndParsesRecordedAndEffectiveLevel() throws Exception {
+        AtomicReference<SignableRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(captureRequest(exchange));
+            sendResponse(exchange, 200, "{\"name\":\"esm\",\"logLevel\":\"\",\"effectiveLevel\":\"info\","
+                    + "\"source\":\"configuration\",\"channel\":\"module.esm\"}");
+        });
+
+        GetLogLevelResponse response = newClient().getLogLevel("esm");
+
+        assertEquals("get-log-level", received.get().header("x-euclid-action"));
+        assertEquals("{\"name\":\"esm\"}", received.get().body());
+        assertEquals("esm", response.name());
+        assertEquals("", response.logLevel());
+        assertEquals("info", response.effectiveLevel());
+        assertEquals("configuration", response.source());
+        assertEquals("module.esm", response.channel());
     }
 
     @Test

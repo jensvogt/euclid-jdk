@@ -14,6 +14,10 @@ import de.jensvogt.euclid.auth.TokenRefreshable;
 import de.jensvogt.euclid.dto.emm.CreateBackupRequest;
 import de.jensvogt.euclid.dto.emm.CreateBackupResponse;
 import de.jensvogt.euclid.dto.emm.ExportRequest;
+import de.jensvogt.euclid.dto.emm.GetInstancesResponse;
+import de.jensvogt.euclid.dto.emm.GetLogLevelResponse;
+import de.jensvogt.euclid.dto.emm.GetServerVersionResponse;
+import de.jensvogt.euclid.dto.emm.GetThreadsResponse;
 import de.jensvogt.euclid.dto.emm.ImportRequest;
 import de.jensvogt.euclid.dto.emm.ImportResponse;
 import de.jensvogt.euclid.dto.emm.ListBackupsResponse;
@@ -217,6 +221,46 @@ public final class EuclidEmm implements TokenRefreshable, SigningSchemeSelectabl
     }
 
     /**
+     * Shows the version of the euclid-mgr the endpoint is served by.
+     * <p>
+     * That is the manager's own version, which after a package upgrade that has not restarted it
+     * can differ from what is installed.
+     *
+     * @return the manager's version
+     * @throws EuclidServiceException with HTTP 401 if the session is not authenticated, or 403 if
+     *                                the caller is not an administrator
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     */
+    public GetServerVersionResponse getServerVersion() throws IOException, InterruptedException {
+        JsonNode root = post("get-server-version", "{}");
+        return new GetServerVersionResponse(textOrNull(root, "version"));
+    }
+
+    /**
+     * Shows the instance limits the autoscaler works within for one module: the floor kept running
+     * and the ceiling it may scale up to - the read side of {@link #setInstances}.
+     * <p>
+     * Each limit is the one {@link #setInstances} set, or without one the module's configuration,
+     * which its source says - the two can differ, since either limit can be set on its own. A module
+     * name in the wrong case is accepted as its lower-case spelling.
+     *
+     * @param name the module, e.g. {@code "esm"}
+     * @return the limits in force, where each comes from, and how many instances run now
+     * @throws EuclidServiceException with HTTP 400 if the name is missing; 401 if the session is not
+     *                                authenticated; 403 if the caller is not an administrator; 404 if
+     *                                no such module is known
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     */
+    public GetInstancesResponse getInstances(String name) throws IOException, InterruptedException {
+        JsonNode root = post("get-instances", moduleNameBody(name));
+        return new GetInstancesResponse(textOrNull(root, "name"), root.path("minInstances").asLong(),
+                root.path("maxInstances").asLong(), textOrNull(root, "minInstancesSource"),
+                textOrNull(root, "maxInstancesSource"), root.path("runningInstances").asLong());
+    }
+
+    /**
      * Sets a module's floor and ceiling for the autoscaler.
      *
      * @param name         the module, e.g. {@code "esm"}
@@ -289,6 +333,32 @@ public final class EuclidEmm implements TokenRefreshable, SigningSchemeSelectabl
     }
 
     /**
+     * Shows the number of worker threads each of a module's processes runs - the read side of
+     * {@link #setThreads}.
+     * <p>
+     * One number, not a range: a module runs a fixed pool of threads, and only its instances are
+     * scaled. The count is the one {@link #setThreads} set, or without one
+     * {@code euclid.modules.<module>.threads}. When neither says anything,
+     * {@link GetThreadsResponse#threads()} is {@code null} and the source {@code "module default"}:
+     * the module then uses a default compiled into it, which is not known outside it.
+     *
+     * @param name the module, e.g. {@code "eqs"}
+     * @return the thread count, where it comes from, and how many instances run now
+     * @throws EuclidServiceException with HTTP 400 if the name is missing; 401 if the session is not
+     *                                authenticated; 403 if the caller is not an administrator; 404 if
+     *                                no such module is known
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     */
+    public GetThreadsResponse getThreads(String name) throws IOException, InterruptedException {
+        JsonNode root = post("get-threads", moduleNameBody(name));
+        JsonNode threads = root.get("threads");
+        return new GetThreadsResponse(textOrNull(root, "name"),
+                threads == null || threads.isNull() ? null : threads.asLong(),
+                textOrNull(root, "source"), root.path("runningInstances").asLong());
+    }
+
+    /**
      * Sets the level the manager logs a module's own output at, on the module's channel
      * {@code "module.<name>"}. Takes effect on the next reconcile, without restarting the module or
      * interrupting a request.
@@ -316,6 +386,30 @@ public final class EuclidEmm implements TokenRefreshable, SigningSchemeSelectabl
         JsonNode root = post("set-log-level", OBJECT_MAPPER.writeValueAsString(new SetLogLevelRequest(name, effective)));
         return new SetLogLevelResponse(textOrNull(root, "name"), textOrNull(root, "logLevel"),
                 textOrNull(root, "channel"));
+    }
+
+    /**
+     * Shows the level a module's own output is logged at by the manager, on its channel
+     * {@code "module.<name>"} - the read side of {@link #setLogLevel}.
+     * <p>
+     * Both what is recorded and what is in force come back, because the recorded level is empty for
+     * a module nobody has set one for, and "empty" does not tell anybody what the module is logged
+     * at: {@link GetLogLevelResponse#effectiveLevel()} is the recorded level, or without it the one
+     * {@code euclid.logging.channels} gives the channel. A module name in the wrong case is accepted
+     * as its lower-case spelling.
+     *
+     * @param name the module, e.g. {@code "esm"}
+     * @return the recorded and effective level, where the latter comes from, and the channel
+     * @throws EuclidServiceException with HTTP 400 if the name is missing; 401 if the session is not
+     *                                authenticated; 403 if the caller is not an administrator; 404 if
+     *                                no such module is known
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     */
+    public GetLogLevelResponse getLogLevel(String name) throws IOException, InterruptedException {
+        JsonNode root = post("get-log-level", moduleNameBody(name));
+        return new GetLogLevelResponse(textOrNull(root, "name"), textOrNull(root, "logLevel"),
+                textOrNull(root, "effectiveLevel"), textOrNull(root, "source"), textOrNull(root, "channel"));
     }
 
     /**
@@ -663,7 +757,7 @@ public final class EuclidEmm implements TokenRefreshable, SigningSchemeSelectabl
     }
 
     /**
-     * Builds the request body for the three actions that name nothing but a module.
+     * Builds the request body for the actions that name nothing but a module.
      *
      * @param name the module the action applies to
      * @return the serialized request body
