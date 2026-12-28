@@ -158,6 +158,11 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
     private static final long LIST_ALL_PAGE_SIZE = 1000;
 
     /**
+     * The match type that reads the prefix field as a regular expression over the key.
+     */
+    private static final String MATCH_TYPE_REGEX = "regex";
+
+    /**
      * The maximum number of attempts allowed for a single step of the create-upload/upload-part/
      * complete-upload sequence. This value determines how many times the system will retry in the
      * case of a transient failure before aborting.
@@ -1579,8 +1584,60 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
      */
     public PurgeBucketResponse purgeBucket(String ern, String prefix, boolean async, boolean notify)
             throws IOException, InterruptedException {
+        return purgeBucket(ern, prefix, null, async, notify);
+    }
+
+    /**
+     * Purges the objects of a bucket whose key matches a regular expression - the counterpart of
+     * {@code euclid-cli esm purge-bucket --regex}.
+     * <p>
+     * The expression is matched by MongoDB (PCRE) and finds keys that contain a match anywhere -
+     * {@code "\.tmp$"} for every .tmp file, {@code "^USER123/.*_wk29_"} for the wk29 files under
+     * USER123/. One that starts with {@code ^} and a literal can be narrowed with the key index; any
+     * other has every key of the bucket looked at. {@link #getObjectCount(String, String, String, boolean)}
+     * with {@code "regex"} counts the same objects, which is how to check what a pattern selects
+     * before deleting it.
+     *
+     * @param ern   the Euclid Resource Name (ERN) of the bucket to be purged
+     * @param regex the expression keys are matched against; must not be empty
+     * @param async whether the server answers before it has finished removing the objects
+     * @return the bucket's ERN, the objects removed or taken on, and the job doing the work
+     * @throws IllegalArgumentException if {@code regex} is null or empty: to the server an empty
+     * text means the whole bucket, and a pattern that went missing must not turn into that
+     * @throws IOException if a network or serialization error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted while waiting for the response
+     * @throws EuclidServiceException with status 400 if the expression does not compile
+     */
+    public PurgeBucketResponse purgeBucketByRegex(String ern, String regex, boolean async)
+            throws IOException, InterruptedException {
+        return purgeBucket(ern, requireRegex(regex), MATCH_TYPE_REGEX, async, true);
+    }
+
+    /**
+     * Purges the objects of a bucket whose key matches {@code prefix} the way {@code matchType}
+     * says, optionally in the background and optionally without telling anybody.
+     *
+     * @param ern       the Euclid Resource Name (ERN) of the bucket to be purged
+     * @param prefix    the text keys are matched against; empty purges them all, but only without a
+     *                  match type
+     * @param matchType how {@code prefix} is matched: null, empty or {@code "prefix"} for a key prefix,
+     *                  {@code "regex"} for a regular expression over the key; the field is only sent
+     *                  for a match type other than the plain prefix
+     * @param async     whether the server answers before it has finished removing the objects
+     * @param notify    whether each deletion is announced to the bucket's subscribers
+     * @return the bucket's ERN, the objects removed or taken on, and the job doing the work
+     * @throws IllegalArgumentException if a match type other than the plain prefix is given with an
+     * empty {@code prefix} - the server refuses that too, this says so sooner
+     * @throws IOException if a network or serialization error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted while waiting for the response
+     * @throws EuclidServiceException with status 400 for an unknown match type or a regex that does
+     * not compile
+     */
+    public PurgeBucketResponse purgeBucket(String ern, String prefix, String matchType, boolean async, boolean notify)
+            throws IOException, InterruptedException {
+        String match = bulkMatchType(prefix, matchType);
         String body = OBJECT_MAPPER.writeValueAsString(PurgeBucketRequest.builder().ern(ern).prefix(prefix)
-                .async(async).notifySubscribers(notify ? null : Boolean.FALSE).build());
+                .matchType(match).async(async).notifySubscribers(notify ? null : Boolean.FALSE).build());
         HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "esm", "purge-bucket",
                 requestHeaders("purge-bucket", body));
 
@@ -1664,7 +1721,61 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
      */
     public DeleteObjectsResponse deleteObjectsByPrefix(String bucketErn, String prefix, boolean async, boolean notify)
             throws IOException, InterruptedException {
-        return deleteObjects(DeleteObjectsRequest.builder().ern(bucketErn).prefix(prefix == null ? "" : prefix)
+        return deleteObjectsByPrefix(bucketErn, prefix, null, async, notify);
+    }
+
+    /**
+     * Deletes everything whose key matches a regular expression - the counterpart of
+     * {@code euclid-cli esm delete-objects --regex}.
+     * <p>
+     * Each object's file, its row and one delete event go, exactly as a single-object delete would
+     * do it. The expression is matched by MongoDB (PCRE) and finds keys that contain a match
+     * anywhere; one that starts with {@code ^} and a literal can be narrowed with the key index, any
+     * other has every key of the bucket looked at. Check what a pattern selects first with
+     * {@link #getObjectCount(String, String, String, boolean)} - it counts the same objects.
+     *
+     * @param bucketErn the ERN of the bucket the objects are in
+     * @param regex     the expression keys are matched against; must not be empty
+     * @param async     whether the server answers before it has finished deleting
+     * @param notify    whether each deletion is announced to the bucket's subscribers
+     * @return the expression, how many objects were deleted or taken on, and the job when there is one
+     * @throws IllegalArgumentException if {@code regex} is null or empty: to the server an empty
+     * text means the whole bucket, and a pattern that went missing must not turn into that
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     * @throws EuclidServiceException with status 400 if the expression does not compile; 404 if there
+     * is no such bucket
+     */
+    public DeleteObjectsResponse deleteObjectsByRegex(String bucketErn, String regex, boolean async, boolean notify)
+            throws IOException, InterruptedException {
+        return deleteObjectsByPrefix(bucketErn, requireRegex(regex), MATCH_TYPE_REGEX, async, notify);
+    }
+
+    /**
+     * Deletes everything whose key matches {@code prefix} the way {@code matchType} says,
+     * optionally in the background and optionally without announcing it.
+     *
+     * @param bucketErn the ERN of the bucket the objects are in
+     * @param prefix    the text keys are matched against; empty for the whole bucket, but only
+     *                  without a match type
+     * @param matchType how {@code prefix} is matched: null, empty or {@code "prefix"} for a key prefix,
+     *                  {@code "regex"} for a regular expression over the key; the field is only sent
+     *                  for a match type other than the plain prefix
+     * @param async     whether the server answers before it has finished deleting
+     * @param notify    whether each deletion is announced to the bucket's subscribers
+     * @return the prefix, how many objects were deleted or taken on, and the job when there is one
+     * @throws IllegalArgumentException if a match type other than the plain prefix is given with an
+     * empty {@code prefix} - the server refuses that too, this says so sooner
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     * @throws EuclidServiceException with status 400 for an unknown match type or a regex that does
+     * not compile; 404 if there is no such bucket
+     */
+    public DeleteObjectsResponse deleteObjectsByPrefix(String bucketErn, String prefix, String matchType, boolean async,
+                                                       boolean notify) throws IOException, InterruptedException {
+        String text = prefix == null ? "" : prefix;
+        String match = bulkMatchType(text, matchType);
+        return deleteObjects(DeleteObjectsRequest.builder().ern(bucketErn).prefix(text).matchType(match)
                 .async(async).notifySubscribers(notify ? null : Boolean.FALSE).build());
     }
 
@@ -1737,8 +1848,58 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
      */
     public TouchObjectResponse touchObject(String bucketErn, String prefix, boolean async)
             throws IOException, InterruptedException {
+        return touchObject(bucketErn, prefix, null, async);
+    }
+
+    /**
+     * Re-announces the objects of a bucket whose key matches a regular expression - the
+     * counterpart of {@code euclid-cli esm touch-object --regex}.
+     * <p>
+     * An expression narrows further than a prefix can - one supplier's week, one file type - which
+     * matters because every consumer of the announcement does its work again. The expression is
+     * matched by MongoDB (PCRE) and finds keys that contain a match anywhere; check what it selects
+     * first with {@link #getObjectCount(String, String, String, boolean)}.
+     *
+     * @param bucketErn the ERN of the bucket whose objects are re-announced
+     * @param regex     the expression keys are matched against; must not be empty
+     * @param async     whether the server answers before it has finished announcing
+     * @return the bucket and how many objects were announced or taken on
+     * @throws IllegalArgumentException if {@code regex} is null or empty: to the server an empty
+     * text means the whole bucket, and a pattern that went missing must not turn into that
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     * @throws EuclidServiceException with status 400 if the expression does not compile
+     */
+    public TouchObjectResponse touchObjectByRegex(String bucketErn, String regex, boolean async)
+            throws IOException, InterruptedException {
+        return touchObject(bucketErn, requireRegex(regex), MATCH_TYPE_REGEX, async);
+    }
+
+    /**
+     * Re-announces the objects of a bucket whose key matches {@code prefix} the way
+     * {@code matchType} says, optionally leaving the server to it.
+     *
+     * @param bucketErn the ERN of the bucket whose objects are re-announced
+     * @param prefix    the text keys are matched against; empty announces them all, but only without
+     *                  a match type
+     * @param matchType how {@code prefix} is matched: null, empty or {@code "prefix"} for a key prefix,
+     *                  {@code "regex"} for a regular expression over the key; the field is only sent
+     *                  for a match type other than the plain prefix
+     * @param async     whether the server answers before it has finished announcing
+     * @return the bucket and how many objects were announced or taken on
+     * @throws IllegalArgumentException if a match type other than the plain prefix is given with an
+     * empty {@code prefix} - the server refuses that too, this says so sooner
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     * @throws EuclidServiceException with status 400 for an unknown match type or a regex that does
+     * not compile
+     */
+    public TouchObjectResponse touchObject(String bucketErn, String prefix, String matchType, boolean async)
+            throws IOException, InterruptedException {
+        String text = prefix == null ? "" : prefix;
+        String match = bulkMatchType(text, matchType);
         String body = OBJECT_MAPPER.writeValueAsString(
-                TouchObjectRequest.builder().ern(bucketErn).prefix(prefix).async(async).build());
+                TouchObjectRequest.builder().ern(bucketErn).prefix(text).matchType(match).async(async).build());
         HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "esm", "touch-object",
                 requestHeaders("touch-object", body));
 
@@ -1849,7 +2010,8 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
      * <p>That figure is a running total, moved as objects are written and removed rather than
      * counted on demand, so this costs one document read whatever the bucket holds. It is always
      * the whole bucket, and only as current as the last time euclid's monitoring module recomputed
-     * it. Use {@link #countObjects(String, String, boolean)} when the answer has to be exact, or
+     * it. Use {@link #getObjectCount(String, boolean)} or
+     * {@link #getObjectCount(String, String, String, boolean)} when the answer has to be exact, or
      * has to be about part of a bucket.
      *
      * <p>This took a {@code prefix} overload until euclid 1.0.73 and the server ignored it,
@@ -1879,10 +2041,10 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
      * of {@code euclid-cli esm get-object-count [--exact]}.
      *
      * <p>Without {@code exact} this is {@link #getObjectCount(String)}: the stored running total,
-     * cheap and only as current as the last recount. With it the objects are counted, the way
-     * {@link #countObjects(String)} counts them - exact at the moment of asking, directory markers
-     * left out, and costing what counting a large bucket costs. To count under a prefix, or with
-     * the directory markers, use {@link #countObjects(String, String, boolean)}.
+     * cheap and only as current as the last recount. With it the objects are counted - exact at
+     * the moment of asking, directory markers left out, and costing what counting a large bucket
+     * costs. To count under a prefix or an expression, or with the directory markers, use
+     * {@link #getObjectCount(String, String, String, boolean)}.
      *
      * @param bucketErn the Euclid Resource Name (ERN) of the bucket
      * @param exact     whether to count for real rather than read the stored total
@@ -1895,10 +2057,59 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
         if (!exact) {
             return getObjectCount(bucketErn);
         }
-        CountObjectsResponse counted = countObjects(bucketErn);
+        return getObjectCount(bucketErn, "", null, false);
+    }
+
+    /**
+     * Counts a bucket's objects, narrowed to those whose key matches {@code prefix} the way
+     * {@code matchType} says - the counterpart of
+     * {@code euclid-cli esm get-object-count --prefix|--regex [--include-directories]}, which
+     * replaced the former {@code count-objects} command.
+     *
+     * <p>This always counts: it runs a query, so the figure is exact at the moment of asking and
+     * costs what counting a bucket's objects costs - on a bucket of a million, not nothing.
+     * {@link #getObjectCount(String)} reads the bucket's stored running total instead. Ask this one
+     * when the answer has to be right or has to be about part of a bucket, and that one when it has
+     * to be cheap or is being polled.
+     *
+     * <p>The expression of a {@code "regex"} count is matched by MongoDB (PCRE) and finds keys that
+     * contain a match anywhere - {@code "\.xml$"} for keys ending in .xml, {@code "^USER123/.*wk29"}
+     * for wk29 files in USER123/. One that starts with {@code ^} and a literal can be narrowed with
+     * the key index; any other has every key of the bucket looked at, so it is slow on a large one.
+     * It counts exactly the objects {@link #deleteObjectsByRegex}, {@link #purgeBucketByRegex} and
+     * {@link #touchObjectByRegex} would act on.
+     *
+     * <p>An ESM from before {@code matchType} ignores it and counts the expression as a literal
+     * prefix - a wrong number, usually 0, with nothing to say so. A server that knows the field
+     * echoes it back, so a {@code "regex"} count whose answer does not echo it is refused with an
+     * {@link EuclidServiceException} rather than believed.
+     *
+     * @param bucketErn          the Euclid Resource Name (ERN) of the bucket whose objects are counted
+     * @param prefix             the text keys are matched against; null or empty counts the whole bucket
+     * @param matchType          how {@code prefix} is matched: {@code "prefix"}, {@code "endsWith"},
+     *                           {@code "contains"} or {@code "regex"}, the same as list-objects;
+     *                           null for {@code "prefix"}, in which case the field is not sent
+     * @param includeDirectories whether to count the zero-byte markers that stand for directories.
+     *                           False matches what a listing shows and what the bucket's own stored
+     *                           figure counts, since a directory is not something a client stored
+     * @return the count, the filter it was taken under, and where it came from
+     * @throws EuclidServiceException if the server refused the request (HTTP 400 for an unknown match
+     *                                type or a regex that does not compile), or did not honour a
+     *                                {@code "regex"} match type
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     */
+    public GetObjectCountResponse getObjectCount(String bucketErn, String prefix, String matchType,
+                                                 boolean includeDirectories) throws IOException, InterruptedException {
+        CountObjectsResponse counted = countObjectsRequest(bucketErn, prefix == null ? "" : prefix, matchType,
+                includeDirectories);
         return GetObjectCountResponse.builder()
                 .ern(counted.ern() != null ? counted.ern() : bucketErn)
                 .count(counted.count())
+                .prefix(counted.prefix())
+                .includeDirectories(counted.includeDirectories())
+                .matchType(counted.matchType())
+                .source(counted.source())
                 .build();
     }
 
@@ -1938,9 +2149,12 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
      * @return the count, for the whole bucket, without the markers that stand for directories
      * @throws IOException if an I/O error occurs during the HTTP request
      * @throws InterruptedException if the operation is interrupted while waiting for a response
+     * @deprecated the {@code count-objects} command became {@code get-object-count --exact}; use
+     * {@link #getObjectCount(String, boolean)} with {@code exact} true
      */
+    @Deprecated
     public CountObjectsResponse countObjects(String bucketErn) throws IOException, InterruptedException {
-        return countObjects(bucketErn, "", false);
+        return countObjectsRequest(bucketErn, "", null, false);
     }
 
     /**
@@ -1962,10 +2176,13 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
      * @return the count, the prefix it was taken under, and whether directories were included
      * @throws IOException if an I/O error occurs during the HTTP request
      * @throws InterruptedException if the operation is interrupted while waiting for a response
+     * @deprecated the {@code count-objects} command became {@code get-object-count --prefix}; use
+     * {@link #getObjectCount(String, String, String, boolean)}
      */
+    @Deprecated
     public CountObjectsResponse countObjects(String bucketErn, String prefix, boolean includeDirectories)
             throws IOException, InterruptedException {
-        return countObjects(bucketErn, prefix, null, includeDirectories);
+        return countObjectsRequest(bucketErn, prefix, null, includeDirectories);
     }
 
     /**
@@ -1992,9 +2209,29 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
      *                                {@code "regex"} match type
      * @throws IOException if an I/O error occurs during the HTTP request
      * @throws InterruptedException if the operation is interrupted while waiting for a response
+     * @deprecated the {@code count-objects} command became {@code get-object-count --prefix|--regex};
+     * use {@link #getObjectCount(String, String, String, boolean)}
      */
+    @Deprecated
     public CountObjectsResponse countObjects(String bucketErn, String prefix, String matchType,
                                              boolean includeDirectories) throws IOException, InterruptedException {
+        return countObjectsRequest(bucketErn, prefix, matchType, includeDirectories);
+    }
+
+    /**
+     * Sends one count-objects request - the server action behind an exact
+     * {@code get-object-count} - and refuses a {@code "regex"} answer that does not echo it.
+     *
+     * @param bucketErn          the ERN of the bucket whose objects are counted
+     * @param prefix             the text keys are matched against; empty counts the whole bucket
+     * @param matchType          how {@code prefix} is matched; null to leave the field out
+     * @param includeDirectories whether to count the markers that stand for directories
+     * @return the server's answer
+     * @throws IOException if an I/O error occurs during the HTTP request
+     * @throws InterruptedException if the operation is interrupted while waiting for a response
+     */
+    private CountObjectsResponse countObjectsRequest(String bucketErn, String prefix, String matchType,
+                                                     boolean includeDirectories) throws IOException, InterruptedException {
         Map<String, Object> request = new LinkedHashMap<>();
         request.put("ern", bucketErn);
         request.put("prefix", prefix);
@@ -2681,11 +2918,79 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
     public List<Path> downloadBucket(String bucketErn, Path directory, String prefix, boolean recursive,
                                      int partSize, int concurrency) throws IOException, InterruptedException {
         String keyPrefix = prefix == null ? "" : prefix;
+        return downloadObjects(bucketErn, directory, listAllObjects(bucketErn, keyPrefix, null), keyPrefix, recursive,
+                partSize, concurrency);
+    }
+
+    /**
+     * Downloads every object whose key matches a regular expression to a local directory - the
+     * counterpart of {@code euclid-cli esm download-bucket --regex}.
+     * <p>
+     * Every match is downloaded, however deeply nested, and each file's path is {@code directory}
+     * followed by the whole key: there is no prefix to strip, and two matches in different
+     * directories must not land on the same file. The expression is matched by MongoDB (PCRE) and
+     * finds keys that contain a match anywhere - {@code "\.xml$"} for every .xml file,
+     * {@code "^USER123/.*_wk29_"} for the wk29 files under USER123/.
+     *
+     * @param bucketErn the source bucket's ERN
+     * @param directory the local directory to download into, created if missing
+     * @param regex     the expression keys are matched against; must not be empty
+     * @return the files written, in key order
+     * @throws IllegalArgumentException if {@code regex} is null or empty
+     * @throws IOException if a key would escape the directory or a download fails; files downloaded
+     * before the failure stay where they are
+     * @throws InterruptedException if the operation is interrupted
+     */
+    public List<Path> downloadBucketByRegex(String bucketErn, Path directory, String regex)
+            throws IOException, InterruptedException {
+        return downloadBucketByRegex(bucketErn, directory, regex, DEFAULT_UPLOAD_PART_SIZE, DEFAULT_CONCURRENCY);
+    }
+
+    /**
+     * Downloads every object whose key matches a regular expression, choosing the part size and how
+     * many parts of each object are fetched at once.
+     *
+     * @param bucketErn   the source bucket's ERN
+     * @param directory   the local directory to download into, created if missing
+     * @param regex       the expression keys are matched against; must not be empty
+     * @param partSize    the size of each part to request, in bytes
+     * @param concurrency how many parts of one object to download at once
+     * @return the files written, in key order
+     * @throws IllegalArgumentException if {@code regex} is null or empty
+     * @throws IOException if a key would escape the directory or a download fails; files downloaded
+     * before the failure stay where they are
+     * @throws InterruptedException if the operation is interrupted
+     * @see #downloadBucketByRegex(String, Path, String)
+     */
+    public List<Path> downloadBucketByRegex(String bucketErn, Path directory, String regex, int partSize,
+                                            int concurrency) throws IOException, InterruptedException {
+        List<EsmObject> objects = listAllObjects(bucketErn, requireRegex(regex), MATCH_TYPE_REGEX);
+        return downloadObjects(bucketErn, directory, objects, "", true, partSize, concurrency);
+    }
+
+    /**
+     * Downloads listed objects below a local directory, each to its key with {@code keyPrefix}
+     * stripped off the front.
+     *
+     * @param bucketErn   the source bucket's ERN
+     * @param directory   the local directory to download into, created if missing
+     * @param objects     the objects to download, in the order to download them
+     * @param keyPrefix   the prefix stripped off each key; empty to keep the whole key
+     * @param recursive   whether keys with a further {@code /} below the prefix are downloaded too
+     * @param partSize    the size of each part to request, in bytes
+     * @param concurrency how many parts of one object to download at once
+     * @return the files written, in order
+     * @throws IOException if a key would escape the directory or a download fails
+     * @throws InterruptedException if the operation is interrupted
+     */
+    private List<Path> downloadObjects(String bucketErn, Path directory, List<EsmObject> objects, String keyPrefix,
+                                       boolean recursive, int partSize, int concurrency)
+            throws IOException, InterruptedException {
         Path root = directory.toAbsolutePath().normalize();
         Files.createDirectories(root);
 
         List<Path> written = new ArrayList<>();
-        for (EsmObject object : listAllObjects(bucketErn, keyPrefix)) {
+        for (EsmObject object : objects) {
             String key = object.key();
             String remainder = key.startsWith(keyPrefix) ? key.substring(keyPrefix.length()) : key;
             if (!recursive && remainder.contains("/")) {
@@ -2702,18 +3007,23 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
     }
 
     /**
-     * Every object under a prefix, read page by page, in key order.
+     * Every object under a prefix - or matching it the way {@code matchType} says - read page by
+     * page, in key order.
      *
      * @param bucketErn the bucket's ERN
-     * @param prefix    the key prefix to list
+     * @param prefix    the key prefix to list, or the text keys are matched against
+     * @param matchType how {@code prefix} is matched; null for a key prefix
      * @return the objects
      * @throws IOException if a listing fails
      * @throws InterruptedException if the operation is interrupted
      */
-    private List<EsmObject> listAllObjects(String bucketErn, String prefix) throws IOException, InterruptedException {
+    private List<EsmObject> listAllObjects(String bucketErn, String prefix, String matchType)
+            throws IOException, InterruptedException {
         List<EsmObject> objects = new ArrayList<>();
         for (long page = 0; ; page++) {
-            ListObjectsResponse listed = listObjects(bucketErn, prefix, LIST_ALL_PAGE_SIZE, page, "key", "asc", false);
+            ListObjectsResponse listed = listObjects(ListObjectsRequest.builder().bucketErn(bucketErn).prefix(prefix)
+                    .matchType(matchType).pageSize(LIST_ALL_PAGE_SIZE).pageIndex(page).sortColumn("key")
+                    .sortDirection("asc").includeDirectories(false).build());
             objects.addAll(listed.objects());
             if (listed.objects().size() < LIST_ALL_PAGE_SIZE) {
                 return objects;
@@ -3353,7 +3663,8 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
         JsonNode root = OBJECT_MAPPER.readTree(responseBody);
         return DeleteObjectsResponse.builder().ern(textOrNull(root, "ern")).asked(root.path("asked").asLong(0))
                 .objects(root.path("objects").asLong(0)).async(root.path("async").asBoolean(false))
-                .prefix(textOrNull(root, "prefix")).jobId(root.path("jobId").asText("")).build();
+                .prefix(textOrNull(root, "prefix")).jobId(root.path("jobId").asText(""))
+                .matchType(textOrNull(root, "matchType")).build();
     }
 
     /**
@@ -3367,7 +3678,7 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
         JsonNode root = OBJECT_MAPPER.readTree(responseBody);
         return TouchObjectResponse.builder().ern(textOrNull(root, "ern")).bucketName(textOrNull(root, "bucketName"))
                 .prefix(textOrNull(root, "prefix")).objects(root.path("objects").asLong(0))
-                .async(root.path("async").asBoolean(false)).build();
+                .async(root.path("async").asBoolean(false)).matchType(textOrNull(root, "matchType")).build();
     }
 
     /**
@@ -3712,6 +4023,46 @@ public final class EuclidEsm implements TokenRefreshable, SigningSchemeSelectabl
     private static GetObjectSizeResponse toGetObjectSizeResponse(JsonNode node) {
         return new GetObjectSizeResponse(textOrNull(node, "ern"), textOrNull(node, "bucketErn"),
                 textOrNull(node, "key"), node.path("size").asLong(0));
+    }
+
+    /**
+     * The expression for a regex overload, refused when it is null or empty.
+     *
+     * @param regex the expression keys are matched against
+     * @return {@code regex}, unchanged
+     * @throws IllegalArgumentException if {@code regex} is null or empty
+     */
+    private static String requireRegex(String regex) {
+        // To the server an empty text means the whole bucket; a pattern that arrived empty - an
+        // unset variable - must not turn into deleting or re-announcing everything.
+        if (regex == null || regex.isEmpty()) {
+            throw new IllegalArgumentException("regex is empty; use the prefix overload with an empty prefix to mean the whole bucket");
+        }
+        return regex;
+    }
+
+    /**
+     * The match type to send for a bulk action - delete-objects, purge-bucket, touch-object - or
+     * null to leave the field out, which the server reads as a key prefix.
+     * <p>
+     * A match type other than the plain prefix with no text is a pattern that went missing on the
+     * way, and answering it with the whole bucket would act on what nobody named. The server refuses
+     * it; this refuses it before the request is sent.
+     *
+     * @param text      the text keys are matched against
+     * @param matchType the requested match type; null, empty or {@code "prefix"} for a key prefix
+     * @return the match type to send, or null to send none
+     * @throws IllegalArgumentException if a pattern match type comes with an empty text
+     */
+    private static String bulkMatchType(String text, String matchType) {
+        if (matchType == null || matchType.isEmpty() || "prefix".equals(matchType)) {
+            return null;
+        }
+        if (text == null || text.isEmpty()) {
+            throw new IllegalArgumentException("matchType '" + matchType
+                    + "' needs a non-empty prefix to match; leave matchType out to mean the whole bucket");
+        }
+        return matchType;
     }
 
     /**

@@ -1,5 +1,7 @@
 package de.jensvogt.euclid.dto.esm;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+
 /**
  * Request to re-announce objects that are already in a bucket, so a listener that missed their
  * creation events hears about them.
@@ -11,8 +13,23 @@ package de.jensvogt.euclid.dto.esm;
  * @param prefix only re-announce objects whose key starts with this, or empty for the whole bucket
  * @param async  whether the server answers as soon as it has started rather than when it has
  *               finished, which is what a bucket of any size wants
+ * @param matchType how {@code prefix} is matched: null for a key prefix, in which case the field is
+ *               not sent, or {@code "regex"} for a regular expression over the key - the same as
+ *               list-objects. The server refuses a match type with an empty {@code prefix}
  */
-public record TouchObjectRequest(String ern, String prefix, boolean async) {
+public record TouchObjectRequest(String ern, String prefix, boolean async,
+                                 @JsonInclude(JsonInclude.Include.NON_NULL) String matchType) {
+
+    /**
+     * Creates a request that matches {@code prefix} as a key prefix.
+     *
+     * @param ern    see the record component of the same name
+     * @param prefix see the record component of the same name
+     * @param async  see the record component of the same name
+     */
+    public TouchObjectRequest(String ern, String prefix, boolean async) {
+        this(ern, prefix, async, null);
+    }
 
     /**
      * Creates a new instance of the Builder for constructing a TouchObjectRequest object.
@@ -50,6 +67,11 @@ public record TouchObjectRequest(String ern, String prefix, boolean async) {
         private boolean async;
 
         /**
+         * How the prefix is matched; null for a key prefix.
+         */
+        private String matchType;
+
+        /**
          * Sets the ERN of the bucket whose objects are re-announced.
          *
          * @param ern the ERN of the bucket
@@ -83,12 +105,23 @@ public record TouchObjectRequest(String ern, String prefix, boolean async) {
         }
 
         /**
+         * Sets how the prefix is matched.
+         *
+         * @param matchType {@code "regex"} for a regular expression over the key; null for a key prefix
+         * @return the builder instance
+         */
+        public Builder matchType(String matchType) {
+            this.matchType = matchType;
+            return this;
+        }
+
+        /**
          * Builds and returns a new instance of TouchObjectRequest using the properties set on the Builder.
          *
          * @return a new TouchObjectRequest instance.
          */
         public TouchObjectRequest build() {
-            return new TouchObjectRequest(ern, prefix, async);
+            return new TouchObjectRequest(ern, prefix, async, matchType);
         }
     }
 }

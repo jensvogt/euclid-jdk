@@ -20,9 +20,26 @@ package de.jensvogt.euclid.dto.esm;
  * @param jobId   the background job doing the work, for a delete by prefix taken on with
  *                {@code async}; empty otherwise, since a delete by key in the background is not a
  *                recorded job
+ * @param matchType how {@code prefix} was matched, echoed as the request said it - {@code "regex"}
+ *                for an expression; null or empty for a plain prefix or a delete by key, and null
+ *                from a server that predates matching anything but a prefix
  */
 public record DeleteObjectsResponse(String ern, long asked, long objects, boolean async, String prefix,
-                                    String jobId) {
+                                    String jobId, String matchType) {
+
+    /**
+     * Creates a response without the match type, which reads as null.
+     *
+     * @param ern     see the record component of the same name
+     * @param asked   see the record component of the same name
+     * @param objects see the record component of the same name
+     * @param async   see the record component of the same name
+     * @param prefix  see the record component of the same name
+     * @param jobId   see the record component of the same name
+     */
+    public DeleteObjectsResponse(String ern, long asked, long objects, boolean async, String prefix, String jobId) {
+        this(ern, asked, objects, async, prefix, jobId, null);
+    }
 
     /**
      * Creates a new instance of the Builder for constructing a DeleteObjectsResponse object.
@@ -73,6 +90,11 @@ public record DeleteObjectsResponse(String ern, long asked, long objects, boolea
          * The background job doing the work, empty when there is none.
          */
         private String jobId = "";
+
+        /**
+         * How the prefix was matched.
+         */
+        private String matchType;
 
         /**
          * Sets the ERN of the bucket.
@@ -141,12 +163,23 @@ public record DeleteObjectsResponse(String ern, long asked, long objects, boolea
         }
 
         /**
+         * Sets how the prefix was matched.
+         *
+         * @param matchType the match type the server echoed
+         * @return the builder instance
+         */
+        public Builder matchType(String matchType) {
+            this.matchType = matchType;
+            return this;
+        }
+
+        /**
          * Builds and returns a new instance of DeleteObjectsResponse using the properties set on the Builder.
          *
          * @return a new DeleteObjectsResponse instance.
          */
         public DeleteObjectsResponse build() {
-            return new DeleteObjectsResponse(ern, asked, objects, async, prefix, jobId);
+            return new DeleteObjectsResponse(ern, asked, objects, async, prefix, jobId, matchType);
         }
     }
 }
