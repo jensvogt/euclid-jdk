@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.64](https://github.com/jensvogt/euclid-jdk/compare/euclid-jdk-v0.1.63...euclid-jdk-v0.1.64) (2026-12-28)
+
+
+### Features
+
+* sync EAG and EAM with backend ([d118f55](https://github.com/jensvogt/euclid-jdk/commit/d118f555a7743ee321e72cdd8ede252cc9f4b2bd))
+* sync EAP with backend (application logs relay) ([9351d0f](https://github.com/jensvogt/euclid-jdk/commit/9351d0f904b4290886bc2fd3453fe3d88b2315a2))
+* sync EMM, EMO and EQS with backend ([593fbb3](https://github.com/jensvogt/euclid-jdk/commit/593fbb3f9a94b382ddd87e109d7ae29509f2ae24))
+* sync ENS with backend ([4b41a6f](https://github.com/jensvogt/euclid-jdk/commit/4b41a6fd5265fdcff67c4fd752baf43cd7f033a4))
+* sync ESM with backend ([7f431d1](https://github.com/jensvogt/euclid-jdk/commit/7f431d1d44c32d1ec61b10ec0943ad16d266e51e))
+* sync JDK with backend changes since 2026-12-04 ([3900b3e](https://github.com/jensvogt/euclid-jdk/commit/3900b3e355114075184ef29f018ea65c0b71de05))
+
 ## [0.1.63](https://github.com/jensvogt/euclid-jdk/compare/euclid-jdk-v0.1.62...euclid-jdk-v0.1.63) (2026-12-08)
 
 
