@@ -22,6 +22,8 @@ import de.jensvogt.euclid.dto.eam.DeleteUserGroupRequest;
 import de.jensvogt.euclid.dto.eam.DeleteUserRequest;
 import de.jensvogt.euclid.dto.eam.GetAccountRequest;
 import de.jensvogt.euclid.dto.eam.GetAccountResponse;
+import de.jensvogt.euclid.dto.eam.GetNamespaceRequest;
+import de.jensvogt.euclid.dto.eam.GetNamespaceResponse;
 import de.jensvogt.euclid.dto.eam.GetUserGroupRequest;
 import de.jensvogt.euclid.dto.eam.GetUserGroupResponse;
 import de.jensvogt.euclid.dto.eam.GetUserRequest;
@@ -1329,6 +1331,64 @@ public record EuclidSession(String token, String userId, String accountId, Strin
         }
 
         return toNamespace(OBJECT_MAPPER.readTree(response.body()).get("namespace"));
+    }
+
+    /**
+     * Retrieves one namespace, by account ID and name or by ERN.
+     * <p>
+     * A namespace's name is unique only within its account, so it is named by the pair, or by its
+     * ERN alone: a {@code nameOrErn} starting with {@code "ern:"} is taken as an ERN and
+     * {@code accountId} is not sent - which is what {@code euclid-cli eam get-namespace --name}
+     * does with one.
+     *
+     * @param accountId the account the namespace belongs to; ignored when {@code nameOrErn} is an ERN
+     * @param nameOrErn the namespace name, or its full ERN
+     * @return the namespace
+     * @throws EuclidServiceException if the namespace does not exist or is not visible to this
+     *                                session (404), or if a name is given without an account (400)
+     * @throws IOException            if an I/O error occurs during the operation
+     * @throws InterruptedException   if the operation is interrupted while waiting for a response
+     * @see #getNamespace(GetNamespaceRequest)
+     */
+    public GetNamespaceResponse getNamespace(String accountId, String nameOrErn) throws IOException, InterruptedException {
+        GetNamespaceRequest.Builder request = GetNamespaceRequest.builder();
+        if (nameOrErn != null && nameOrErn.startsWith("ern:")) {
+            request.ern(nameOrErn);
+        } else {
+            request.accountId(accountId == null ? "" : accountId).name(nameOrErn == null ? "" : nameOrErn);
+        }
+        return getNamespace(request.build());
+    }
+
+    /**
+     * Retrieves one namespace, named as the request says.
+     * <p>
+     * The namespace comes back exactly as a listing describes each of its own, so this is the
+     * single-namespace form of {@link #listNamespaces(ListNamespacesRequest)} - and it answers for
+     * the same set: an account administrator sees every namespace of the account, anybody else
+     * those a grant of theirs names (or covers with {@code "*"}). Any other namespace is reported
+     * as not found, exactly like one that does not exist, so asking cannot be used to learn which
+     * namespaces an account has.
+     *
+     * @param request the account ID and name, or the ERN, of the namespace
+     * @return the namespace
+     * @throws EuclidServiceException if the namespace does not exist or is not visible to this
+     *                                session (404), or if neither the pair nor an ERN is given, or
+     *                                only half of the pair (400)
+     * @throws IOException            if an I/O error occurs during the operation
+     * @throws InterruptedException   if the operation is interrupted while waiting for a response
+     */
+    public GetNamespaceResponse getNamespace(GetNamespaceRequest request) throws IOException, InterruptedException {
+        String body = OBJECT_MAPPER.writeValueAsString(request);
+        HttpResponse<String> response = new EuclidHttpClient(caCertPath).post(baseUrl + "/", body, "eam", "get-namespace",
+                requestHeaders(Map.of("Content-Type", "application/json", "Authorization", "Bearer " + token)));
+
+        if (response.statusCode() / 100 != 2) {
+            throw new EuclidServiceException("eam", "get-namespace", response.statusCode(), response.body());
+        }
+
+        return GetNamespaceResponse.builder()
+                .namespace(toNamespace(OBJECT_MAPPER.readTree(response.body()).get("namespace"))).build();
     }
 
     /**

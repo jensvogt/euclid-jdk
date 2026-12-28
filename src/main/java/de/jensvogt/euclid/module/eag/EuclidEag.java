@@ -8,7 +8,10 @@ import de.jensvogt.euclid.auth.SignableRequest;
 import de.jensvogt.euclid.auth.SigningScheme;
 import de.jensvogt.euclid.auth.SigningSchemeSelectable;
 import de.jensvogt.euclid.auth.TokenRefreshable;
+import de.jensvogt.euclid.dto.eag.AllowedSourcesRequest;
+import de.jensvogt.euclid.dto.eag.AllowedSourcesResponse;
 import de.jensvogt.euclid.dto.eag.CreateRouteRequest;
+import de.jensvogt.euclid.dto.eag.GetRouteCountResponse;
 import de.jensvogt.euclid.dto.eag.ListListenersResponse;
 import de.jensvogt.euclid.dto.eag.ListRoutesRequest;
 import de.jensvogt.euclid.dto.eag.RouteIdRequest;
@@ -61,6 +64,11 @@ import java.util.function.Supplier;
  * may share a path only if their methods do not overlap, which is how reads and writes of one
  * resource go to different applications; an overlap is refused with 409 rather than resolved by
  * whichever the gateway happened to consider first.
+ * <p>
+ * A route may also be limited to the networks its callers connect from - see
+ * {@link Route#allowedSources()}. That list is checked before anything else about a request,
+ * authentication included, and is changed entry by entry with {@link #addAllowedSources} and
+ * {@link #removeAllowedSources}, or replaced whole through {@link #updateRoute}.
  * <p>
  * Every action here decides what is exposed to the outside world and on what terms, so every one of
  * them is administrator-only server-side: a session whose {@link
@@ -337,27 +345,27 @@ public final class EuclidEag implements TokenRefreshable, SigningSchemeSelectabl
     }
 
     /**
-     * Lists the routes whose path starts with a prefix - what somebody asking "what is published
-     * under {@code /api}" wants.
+     * Lists the routes whose route ID starts with a prefix.
      * <p>
-     * The prefix filters on the path rather than on the route ID, and is matched literally rather
-     * than as a pattern, so {@code /api/v1.0} does not also match {@code /api/v1X0}.
+     * The prefix filters on the route ID - the name every listing shows - rather than on the path,
+     * and is matched literally rather than as a pattern, so {@code orders.v1} does not also match
+     * {@code ordersXv1}.
      *
-     * @param pathPrefix only routes whose path starts with this are returned; empty returns all
+     * @param prefix     only routes whose route ID starts with this are returned; empty returns all
      * @return the matching routes
      * @throws IOException          if an I/O error occurs during the operation
      * @throws InterruptedException if the operation is interrupted
      */
-    public List<Route> listRoutes(String pathPrefix) throws IOException, InterruptedException {
-        return listRoutes(ListRoutesRequest.builder().prefix(pathPrefix).build());
+    public List<Route> listRoutes(String prefix) throws IOException, InterruptedException {
+        return listRoutes(ListRoutesRequest.builder().prefix(prefix).build());
     }
 
     /**
-     * Lists the routes whose path matches a search text the way the request says - as a prefix, a
-     * suffix, a substring or a regular expression.
+     * Lists the routes whose route ID matches a search text the way the request says - as a prefix,
+     * a suffix, a substring or a regular expression.
      * <p>
-     * What {@link #listRoutes(String)} cannot ask: "every route ending in {@code /export}", say, or
-     * "everything under any {@code /v2}". A match type the server does not know, or a regular
+     * What {@link #listRoutes(String)} cannot ask: "every route ending in {@code -export}", say, or
+     * "every route with {@code v2} anywhere in its ID". A match type the server does not know, or a regular
      * expression that does not compile, is refused with HTTP 400.
      *
      * @param request the search text and how to match it
@@ -370,6 +378,58 @@ public final class EuclidEag implements TokenRefreshable, SigningSchemeSelectabl
     }
 
     /**
+     * Counts the routes of this client's account and namespace, inactive ones included.
+     *
+     * @return the number of routes
+     * @throws IOException          if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @see #getRouteCount(String, String)
+     */
+    public GetRouteCountResponse getRouteCount() throws IOException, InterruptedException {
+        return getRouteCount("", null);
+    }
+
+    /**
+     * Counts the routes whose route ID starts with {@code prefix}.
+     *
+     * @param prefix the text route IDs must start with; empty counts every route
+     * @return the number of matching routes, with the prefix echoed back
+     * @throws IOException          if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @see #getRouteCount(String, String)
+     */
+    public GetRouteCountResponse getRouteCount(String prefix) throws IOException, InterruptedException {
+        return getRouteCount(prefix, null);
+    }
+
+    /**
+     * Counts the routes whose route ID matches {@code prefix} the way {@code matchType} says - the
+     * counterpart of {@code euclid-cli eag get-route-count}.
+     * <p>
+     * The same filter {@link #listRoutes(ListRoutesRequest)} applies, read the same way, so a count
+     * and the list it stands for agree. A count of its own rather than the listing's length because
+     * list-routes is not paged: counting that way would send every route back to learn one number.
+     *
+     * @param prefix    the text route IDs are matched against; empty or null counts every route
+     * @param matchType {@code "prefix"}, {@code "endsWith"}, {@code "contains"} or {@code "regex"};
+     *                  empty or null means {@code "prefix"}
+     * @return the number of matching routes, with the filter echoed back
+     * @throws EuclidServiceException if the match type is unknown or the regular expression does
+     *                                not compile (400)
+     * @throws IOException            if an I/O error occurs during the operation
+     * @throws InterruptedException   if the operation is interrupted
+     */
+    public GetRouteCountResponse getRouteCount(String prefix, String matchType)
+            throws IOException, InterruptedException {
+        String filter = prefix == null ? "" : prefix;
+        String match = matchType == null || matchType.isEmpty() ? null : matchType;
+        JsonNode root = post("get-route-count",
+                OBJECT_MAPPER.writeValueAsString(ListRoutesRequest.builder().prefix(filter).matchType(match).build()));
+        return new GetRouteCountResponse(textOrNull(root, "prefix"), textOrNull(root, "matchType"),
+                root.path("count").asLong(0));
+    }
+
+    /**
      * Reads one route by its ID.
      *
      * @param routeId the route to read
@@ -379,6 +439,89 @@ public final class EuclidEag implements TokenRefreshable, SigningSchemeSelectabl
      */
     public Route getRoute(String routeId) throws IOException, InterruptedException {
         return toRoute(post("get-route", routeIdBody(routeId)));
+    }
+
+    /**
+     * Lists the client addresses and CIDR ranges one route accepts requests from, in the canonical
+     * form they are stored in (a single address as {@code /32} or {@code /128}).
+     * <p>
+     * An empty list means the route is open to every address, and
+     * {@link AllowedSourcesResponse#restricted()} says so as {@code false}.
+     *
+     * @param routeId the route whose allowed sources to list
+     * @return the route's allowed sources
+     * @throws EuclidServiceException if the route does not exist (404)
+     * @throws IOException            if an I/O error occurs during the operation
+     * @throws InterruptedException   if the operation is interrupted
+     */
+    public AllowedSourcesResponse listAllowedSources(String routeId) throws IOException, InterruptedException {
+        return toAllowedSources(post("list-allowed-sources", routeIdBody(routeId)));
+    }
+
+    /**
+     * Adds client addresses or CIDR ranges to the ones a route accepts requests from, keeping those
+     * already listed. An entry that is listed already is no error - adding is "make sure it is in" -
+     * and is left out of {@link AllowedSourcesResponse#added()}.
+     * <p>
+     * Careful with a route that has no list yet: it is open to every address, and after this it
+     * accepts only the entries added - {@link AllowedSourcesResponse#restricted()} turns
+     * {@code true}.
+     *
+     * @param routeId the route to change
+     * @param sources the addresses or networks to allow, e.g. {@code List.of("192.168.178.0/24")};
+     *                at least one
+     * @return the route's allowed sources afterwards, with the entries that were new as added
+     * @throws EuclidServiceException if no source is given or one is not an address or network
+     *                                (400), or the route does not exist (404)
+     * @throws IOException            if an I/O error occurs during the operation
+     * @throws InterruptedException   if the operation is interrupted
+     */
+    public AllowedSourcesResponse addAllowedSources(String routeId, List<String> sources)
+            throws IOException, InterruptedException {
+        return toAllowedSources(post("add-allowed-source", OBJECT_MAPPER.writeValueAsString(
+                AllowedSourcesRequest.builder().routeId(routeId).sources(sources).build())));
+    }
+
+    /**
+     * Removes client addresses or CIDR ranges from the ones a route accepts requests from, refusing
+     * to remove the last one.
+     *
+     * @param routeId the route to change
+     * @param sources the addresses or networks to remove; at least one
+     * @return the route's allowed sources afterwards, with the entries removed as removed
+     * @throws IOException          if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @see #removeAllowedSources(String, List, boolean)
+     */
+    public AllowedSourcesResponse removeAllowedSources(String routeId, List<String> sources)
+            throws IOException, InterruptedException {
+        return removeAllowedSources(routeId, sources, false);
+    }
+
+    /**
+     * Removes client addresses or CIDR ranges from the ones a route accepts requests from.
+     * <p>
+     * All or nothing: each entry has to be listed - {@code 192.168.1.7} removes
+     * {@code 192.168.1.7/32} - and if one is not, nothing is removed and the 404 names it. A range is
+     * removed as listed, never split: removing {@code 10.0.0.5} from a route that allows
+     * {@code 10.0.0.0/8} is an error, not a hole in the range. Removing the last entry would open
+     * the route to every address, so it is refused with 409 unless {@code open} is {@code true}.
+     *
+     * @param routeId the route to change
+     * @param sources the addresses or networks to remove; at least one
+     * @param open    {@code true} to allow removing the last entry, which opens the route to every
+     *                address
+     * @return the route's allowed sources afterwards, with the entries removed as removed
+     * @throws EuclidServiceException if no source is given or one is not an address or network
+     *                                (400), the route or one of the entries does not exist (404),
+     *                                or the last entry would go without {@code open} (409)
+     * @throws IOException            if an I/O error occurs during the operation
+     * @throws InterruptedException   if the operation is interrupted
+     */
+    public AllowedSourcesResponse removeAllowedSources(String routeId, List<String> sources, boolean open)
+            throws IOException, InterruptedException {
+        return toAllowedSources(post("remove-allowed-source", OBJECT_MAPPER.writeValueAsString(
+                AllowedSourcesRequest.builder().routeId(routeId).sources(sources).open(open).build())));
     }
 
     /**
@@ -418,7 +561,7 @@ public final class EuclidEag implements TokenRefreshable, SigningSchemeSelectabl
     }
 
     /**
-     * Builds the request body for the two actions that name nothing but a route.
+     * Builds the request body for the actions that name nothing but a route.
      *
      * @param routeId the route the action applies to
      * @return the serialized request body
@@ -490,11 +633,34 @@ public final class EuclidEag implements TokenRefreshable, SigningSchemeSelectabl
                 textOrNull(node, "moduleTarget"),
                 textOrNull(node, "moduleAction"),
                 toStringList(node.get("methods")),
+                toStringList(node.get("allowedSources")),
                 RouteAuthentication.fromWireValue(textOrNull(node, "authentication")),
                 node.path("timeout").asLong(0),
                 node.path("active").asBoolean(true),
                 textOrNull(node, "created"),
                 textOrNull(node, "modified"));
+    }
+
+    /**
+     * Builds an {@link AllowedSourcesResponse} from what list-, add- and remove-allowed-source
+     * answer with.
+     * <p>
+     * {@code restricted} falls back to whether the list has entries, and {@code count} to its
+     * length, should a server leave them out - both are derived from the list anyway.
+     *
+     * @param node the JSON object describing the route's allowed sources
+     * @return the parsed allowed sources
+     */
+    private static AllowedSourcesResponse toAllowedSources(JsonNode node) {
+        List<String> sources = toStringList(node.get("allowedSources"));
+        return AllowedSourcesResponse.builder()
+                .routeId(textOrNull(node, "routeId"))
+                .allowedSources(sources)
+                .count(node.path("count").asLong(sources.size()))
+                .restricted(node.path("restricted").asBoolean(!sources.isEmpty()))
+                .added(toStringList(node.get("added")))
+                .removed(toStringList(node.get("removed")))
+                .build();
     }
 
     /**

@@ -1,18 +1,20 @@
 package de.jensvogt.euclid.dto.eag;
 
 /**
- * Request to list the gateway's routes.
+ * Request to list the gateway's routes, and to count them - get-route-count reads the same two
+ * fields the same way, so a count and the list it stands for agree.
  *
- * <p>The prefix filters on the route's <em>path</em>, not on its ID - which is what somebody asking
- * "what is published under {@code /api}" wants. It is matched literally rather than as a pattern,
- * so {@code /api/v1.0} does not also match {@code /api/v1X0} - unless {@code matchType} asks for a
- * regular expression, which is the one way to have the text read as a pattern.
+ * <p>The prefix filters on the route's <em>ID</em>, not on its path - the name every listing and the
+ * console's filter box show, so that a filter typed against what is on screen finds it. It is
+ * matched literally rather than as a pattern, so {@code orders.v1} does not also match
+ * {@code ordersXv1} - unless {@code matchType} asks for a regular expression, which is the one way
+ * to have the text read as a pattern.
  *
  * <p>There is no paging here: the route table is a piece of configuration somebody wrote, not a
  * data set, and an installation with enough routes for a page boundary to matter would be one
  * nobody could reason about anyway.
  *
- * @param prefix    the text routes' paths are matched against; empty returns all of them. Despite
+ * @param prefix    the text route IDs are matched against; empty returns all of them. Despite
  *                  the name it is only a prefix under the default {@code matchType}
  * @param matchType how {@code prefix} is matched: {@code "prefix"}, {@code "endsWith"},
  *                  {@code "contains"} or {@code "regex"}, or {@code null} for {@code "prefix"},
@@ -43,7 +45,7 @@ public record ListRoutesRequest(String prefix, String matchType) {
         }
 
         /**
-         * Only routes whose path starts with this are returned.
+         * Only routes whose route ID starts with this are returned.
          */
         private String prefix = "";
 
@@ -53,9 +55,9 @@ public record ListRoutesRequest(String prefix, String matchType) {
         private String matchType;
 
         /**
-         * Sets the path prefix to filter by.
+         * Sets the route ID prefix to filter by.
          *
-         * @param prefix the path prefix
+         * @param prefix the route ID prefix
          * @return the builder instance
          */
         public Builder prefix(String prefix) {
@@ -64,7 +66,7 @@ public record ListRoutesRequest(String prefix, String matchType) {
         }
 
         /**
-         * Sets how the prefix text is matched against each path.
+         * Sets how the prefix text is matched against each route ID.
          *
          * @param matchType {@code "prefix"}, {@code "endsWith"}, {@code "contains"} or
          *                  {@code "regex"}; {@code null} for {@code "prefix"}. Every type but

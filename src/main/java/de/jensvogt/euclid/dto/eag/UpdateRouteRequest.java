@@ -57,12 +57,17 @@ import java.util.List;
  *                       list, or {@code null} to leave it alone; an empty list accepts any
  * @param timeout        seconds the backend has to answer, from 0 to 3600 with 0 the gateway's
  *                       default, or {@code null} to leave it alone
+ * @param allowedSources client addresses and CIDR ranges allowed to call the route, replacing the
+ *                       current list as {@code methods} does, or {@code null} to leave it alone. An
+ *                       empty list opens the route to every address again; to change single entries
+ *                       use {@link de.jensvogt.euclid.module.eag.EuclidEag#addAllowedSources} and
+ *                       {@link de.jensvogt.euclid.module.eag.EuclidEag#removeAllowedSources}
  */
 public record UpdateRouteRequest(String routeId, String path, String applicationId, String moduleTarget,
                                  String moduleAction, List<String> methods, String region, String namespace,
                                  String authentication, Boolean active, String type, String bucket,
                                  String keyPrefix, Long maxBytes, Long partSize, List<String> contentTypes,
-                                 Long timeout) {
+                                 Long timeout, List<String> allowedSources) {
 
     /**
      * Creates a new instance of the Builder for constructing an UpdateRouteRequest object.
@@ -168,6 +173,11 @@ public record UpdateRouteRequest(String routeId, String path, String application
          * Seconds the backend has to answer.
          */
         private Long timeout;
+
+        /**
+         * Client addresses and CIDR ranges allowed to call the route, null to leave them alone.
+         */
+        private List<String> allowedSources;
 
         /**
          * Sets the route to change.
@@ -360,6 +370,18 @@ public record UpdateRouteRequest(String routeId, String path, String application
         }
 
         /**
+         * Replaces the client addresses and CIDR ranges allowed to call the route.
+         *
+         * @param allowedSources addresses or networks, e.g. {@code List.of("10.0.0.0/8")}; empty
+         *                       opens the route to every address again
+         * @return the builder instance
+         */
+        public Builder allowedSources(List<String> allowedSources) {
+            this.allowedSources = allowedSources;
+            return this;
+        }
+
+        /**
          * Builds and returns a new instance of UpdateRouteRequest using the properties set on the Builder.
          *
          * @return a new UpdateRouteRequest instance.
@@ -367,7 +389,7 @@ public record UpdateRouteRequest(String routeId, String path, String application
         public UpdateRouteRequest build() {
             return new UpdateRouteRequest(routeId, path, applicationId, moduleTarget, moduleAction, methods, region,
                     namespace, authentication, active, type, bucket, keyPrefix, maxBytes, partSize, contentTypes,
-                    timeout);
+                    timeout, allowedSources);
         }
     }
 }
