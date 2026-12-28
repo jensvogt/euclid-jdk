@@ -41,6 +41,14 @@ import java.util.List;
  * @param methods       the HTTP methods this route answers for, upper case. Empty means all of
  *                      them - and keeps meaning all, so a route written before PATCH existed does
  *                      not quietly refuse it
+ * @param allowedSources the networks a caller may connect from, in canonical CIDR notation -
+ *                      {@code 10.0.0.0/8}, {@code 2001:db8::/32}, or one address as
+ *                      {@code 192.168.1.7/32}. Empty means anywhere. Checked before anything else
+ *                      about a request, authentication included, so a caller from outside the list
+ *                      is refused with 403 whatever credential it carries. Matched against the
+ *                      connection's own peer address, never an {@code X-Forwarded-For} header the
+ *                      caller could write - so a gateway behind another proxy sees that proxy, and
+ *                      the list has to name it
  * @param authentication what a caller must present before a request is forwarded
  * @param timeout       seconds the backend has to answer a request on this route, or 0 for the
  *                      gateway's default ({@code euclid.gateway.http.backend-timeout}). Per route
@@ -58,7 +66,8 @@ import java.util.List;
  */
 public record Route(String routeId, String ern, String accountId, String region, String namespace, String path,
                     RouteType type, RouteUpload upload, String applicationId, String moduleTarget,
-                    String moduleAction, List<String> methods, RouteAuthentication authentication, long timeout,
+                    String moduleAction, List<String> methods, List<String> allowedSources,
+                    RouteAuthentication authentication, long timeout,
                     boolean active, String created, String modified) {
 
     /**
@@ -79,5 +88,15 @@ public record Route(String routeId, String ern, String accountId, String region,
      */
     public boolean isUploadRoute() {
         return type == RouteType.UPLOAD;
+    }
+
+    /**
+     * Whether this route accepts requests only from the networks in {@link #allowedSources()},
+     * rather than from every address.
+     *
+     * @return {@code true} if the route has a source allow-list
+     */
+    public boolean isSourceRestricted() {
+        return allowedSources != null && !allowedSources.isEmpty();
     }
 }

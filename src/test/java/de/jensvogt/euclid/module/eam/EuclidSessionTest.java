@@ -901,6 +901,67 @@ class EuclidSessionTest {
     }
 
     @Test
+    void getNamespaceSendsAccountIdAndNameAndParsesTheNamespace() throws Exception {
+        AtomicReference<CapturedRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(capture(exchange));
+            sendResponse(exchange, 200, "{\"metadata\":{},\"namespace\":" + namespaceJson("prod") + "}");
+        });
+
+        Namespace namespace = newSession().getNamespace("863459426936", "prod").namespace();
+
+        assertEquals("get-namespace", received.get().header("x-euclid-action"));
+        assertBodyContains(received.get().body(), "\"accountId\":\"863459426936\"", "\"name\":\"prod\"",
+                "\"ern\":\"\"");
+        assertEquals("prod", namespace.name());
+    }
+
+    @Test
+    void getNamespaceAsksByErnWhenGivenOne() throws Exception {
+        AtomicReference<CapturedRequest> received = new AtomicReference<>();
+        server = startServer(exchange -> {
+            received.set(capture(exchange));
+            sendResponse(exchange, 200, "{\"namespace\":" + namespaceJson("prod") + "}");
+        });
+
+        newSession().getNamespace("ignored", "ern:eam:eu-central-1:863459426936::namespace:prod");
+
+        assertBodyContains(received.get().body(), "\"accountId\":\"\"", "\"name\":\"\"",
+                "\"ern\":\"ern:eam:eu-central-1:863459426936::namespace:prod\"");
+    }
+
+    @Test
+    void getNamespaceReadsTheSameShapeAListingDoes() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 200, "{\"namespace\":" + namespaceJson("prod") + "}");
+        });
+
+        Namespace fetched = newSession().getNamespace("863459426936", "prod").namespace();
+
+        server.stop(0);
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 200, "{\"namespaces\":[" + namespaceJson("prod") + "],\"total\":1}");
+        });
+
+        assertEquals(newSession().listNamespaces("863459426936").namespaces().getFirst(), fetched);
+    }
+
+    @Test
+    void getNamespaceThatIsNotVisibleThrows() throws Exception {
+        server = startServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            sendResponse(exchange, 404, "{\"error\":\"Namespace not found\"}");
+        });
+
+        EuclidServiceException exception = assertThrows(EuclidServiceException.class,
+                () -> newSession().getNamespace("863459426936", "secret"));
+
+        assertEquals(404, exception.statusCode());
+    }
+
+    @Test
     void deleteNamespaceSendsAccountIdAndName() throws Exception {
         AtomicReference<CapturedRequest> received = new AtomicReference<>();
         server = startServer(exchange -> {

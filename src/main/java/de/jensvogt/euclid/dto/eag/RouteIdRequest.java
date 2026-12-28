@@ -1,7 +1,8 @@
 package de.jensvogt.euclid.dto.eag;
 
 /**
- * Request body for the two actions that name nothing but a route: get-route and delete-route.
+ * Request body for the actions that name nothing but a route: get-route, delete-route and
+ * list-allowed-sources.
  *
  * @param routeId the route the action applies to
  */

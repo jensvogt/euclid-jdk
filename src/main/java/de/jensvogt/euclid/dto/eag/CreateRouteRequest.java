@@ -66,12 +66,18 @@ import java.util.List;
  *                       the gateway's default. Anything else is refused with 400 rather than
  *                       clamped, since a route cut off sooner than its author was told is worse
  *                       than one that was never created
+ * @param allowedSources client addresses and CIDR ranges allowed to call the route, e.g.
+ *                       {@code 10.0.0.0/8} or {@code 2001:db8::/32}, or {@code null} or empty for
+ *                       every address. Requests from anywhere else are answered 403 before any
+ *                       credential is looked at. The server stores them in canonical form - a single
+ *                       address as {@code /32} or {@code /128} - and refuses an entry that is not an
+ *                       address or network with 400 rather than dropping it
  */
 public record CreateRouteRequest(String routeId, String path, String applicationId, String moduleTarget,
                                  String moduleAction, List<String> methods, String region, String namespace,
                                  String authentication, Boolean active, String type, String bucket,
                                  String keyPrefix, Long maxBytes, Long partSize, List<String> contentTypes,
-                                 Long timeout) {
+                                 Long timeout, List<String> allowedSources) {
 
     /**
      * Creates a new instance of the Builder for constructing a CreateRouteRequest object.
@@ -177,6 +183,11 @@ public record CreateRouteRequest(String routeId, String path, String application
          * Seconds the backend has to answer.
          */
         private Long timeout;
+
+        /**
+         * Client addresses and CIDR ranges allowed to call the route.
+         */
+        private List<String> allowedSources;
 
         /**
          * Sets the name to manage this route under.
@@ -371,6 +382,18 @@ public record CreateRouteRequest(String routeId, String path, String application
         }
 
         /**
+         * Sets the client addresses and CIDR ranges allowed to call the route.
+         *
+         * @param allowedSources addresses or networks, e.g. {@code List.of("10.0.0.0/8")}; empty
+         *                       for every address
+         * @return the builder instance
+         */
+        public Builder allowedSources(List<String> allowedSources) {
+            this.allowedSources = allowedSources;
+            return this;
+        }
+
+        /**
          * Builds and returns a new instance of CreateRouteRequest using the properties set on the Builder.
          *
          * @return a new CreateRouteRequest instance.
@@ -378,7 +401,7 @@ public record CreateRouteRequest(String routeId, String path, String application
         public CreateRouteRequest build() {
             return new CreateRouteRequest(routeId, path, applicationId, moduleTarget, moduleAction, methods, region,
                     namespace, authentication, active, type, bucket, keyPrefix, maxBytes, partSize, contentTypes,
-                    timeout);
+                    timeout, allowedSources);
         }
     }
 }
