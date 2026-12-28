@@ -26,6 +26,8 @@ import de.jensvogt.euclid.dto.ens.GetTopicErnRequest;
 import de.jensvogt.euclid.dto.ens.GetTopicErnResponse;
 import de.jensvogt.euclid.dto.ens.GetTopicMetadataRequest;
 import de.jensvogt.euclid.dto.ens.GetTopicMetadataResponse;
+import de.jensvogt.euclid.dto.ens.ListEmailsRequest;
+import de.jensvogt.euclid.dto.ens.ListEmailsResponse;
 import de.jensvogt.euclid.dto.ens.ListMessagesRequest;
 import de.jensvogt.euclid.dto.ens.ListMessagesResponse;
 import de.jensvogt.euclid.dto.ens.ListSubscriptionsRequest;
@@ -38,6 +40,8 @@ import de.jensvogt.euclid.dto.ens.PurgeAllTopicsRequest;
 import de.jensvogt.euclid.dto.ens.PurgeTopicRequest;
 import de.jensvogt.euclid.dto.ens.PurgeTopicResponse;
 import de.jensvogt.euclid.dto.ens.SetMessageAttributeRequest;
+import de.jensvogt.euclid.dto.ens.SetSubscriptionFilterRequest;
+import de.jensvogt.euclid.dto.ens.SetSubscriptionStatusRequest;
 import de.jensvogt.euclid.dto.ens.SetTopicDeleteAfterDeliveryRequest;
 import de.jensvogt.euclid.dto.ens.SetTopicDeleteAfterDeliveryResponse;
 import de.jensvogt.euclid.dto.ens.SetTopicMaxMessageLengthRequest;
@@ -54,6 +58,7 @@ import de.jensvogt.euclid.dto.ens.UnsubscribeRequest;
 import de.jensvogt.euclid.dto.ens.UpdateMessageBodyRequest;
 import de.jensvogt.euclid.dto.ens.UpdateMessageBodyResponse;
 import de.jensvogt.euclid.dto.ens.model.Message;
+import de.jensvogt.euclid.dto.ens.model.Email;
 import de.jensvogt.euclid.dto.ens.model.Subscription;
 import de.jensvogt.euclid.dto.ens.model.Topic;
 import de.jensvogt.euclid.exception.EuclidServiceException;
@@ -66,6 +71,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -1133,20 +1139,53 @@ public final class EuclidEns implements TokenRefreshable, SigningSchemeSelectabl
     }
 
     /**
-     * Subscribes a target resource to a topic, so messages published to the topic are also
-     * delivered to the target. Only type "SQS" is supported for now, so {@code targetErn} must be
-     * the ERN of an EQS queue.
+     * Subscribes a target to a topic, so messages published to the topic are also delivered to the
+     * target. Subscribing again without a filter keeps the filter the subscription has.
      *
      * @param sourceErn the ERN of the topic messages are published to
-     * @param type      the delivery protocol; only "SQS" is currently supported
-     * @param targetErn the ERN of the delivery target
-     * @return a {@code SubscribeResponse} describing the newly created subscription
+     * @param type      the delivery protocol: "SQS", "ESM" or "EMAIL", any case
+     * @param targetErn the delivery target: an EQS queue ERN for "SQS", an ESM bucket ERN for "ESM",
+     *                  an email address for "EMAIL"
+     * @return a {@code SubscribeResponse} describing the subscription
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @see #subscribe(String, String, String, Map)
+     */
+    public SubscribeResponse subscribe(String sourceErn, String type, String targetErn) throws IOException, InterruptedException {
+        return subscribe(sourceErn, type, targetErn, null);
+    }
+
+    /**
+     * Subscribes a target to a topic, delivering only the messages whose attributes match a filter.
+     * <p>
+     * With type "SQS" the target is an EQS queue. With type "ESM" it is an ESM bucket: every message
+     * is stored in it as an object named {@code <topic>/<yyyy>/<mm>/<dd>/<messageId>.json}, {@code .xml}
+     * or {@code .txt}, with the message's attributes; this needs {@code esm:put-object} on the bucket.
+     * With type "EMAIL" it is an email address, and every message is sent to it as a plain-text email
+     * whose subject is the message's {@code subject} attribute, or the topic's name. EMAIL is refused
+     * unless the installation has email enabled, and for domains it does not allow - see
+     * {@link #listEmails(String, String, long)} for emails that are waiting or could not be sent.
+     * <p>
+     * The filter maps message attribute names to regular expressions; see
+     * {@link #setSubscriptionFilter(String, Map)}. Subscribing again with a {@code null} or empty
+     * filter keeps the filter there is; a non-empty one replaces it. The subscription's status is
+     * left as it was.
+     *
+     * @param sourceErn the ERN of the topic messages are published to
+     * @param type      the delivery protocol: "SQS", "ESM" or "EMAIL", any case
+     * @param targetErn the delivery target: an EQS queue ERN for "SQS", an ESM bucket ERN for "ESM",
+     *                  an email address for "EMAIL"
+     * @param filter    attribute name to regular expression; {@code null} or empty for no filter
+     * @return a {@code SubscribeResponse} describing the subscription, with its status and filter
      * @throws IOException if an I/O error occurs during the operation
      * @throws InterruptedException if the operation is interrupted
      */
-    public SubscribeResponse subscribe(String sourceErn, String type, String targetErn) throws IOException, InterruptedException {
+    public SubscribeResponse subscribe(String sourceErn, String type, String targetErn, Map<String, String> filter)
+            throws IOException, InterruptedException {
         String body = OBJECT_MAPPER.writeValueAsString(
-                SubscribeRequest.builder().sourceErn(sourceErn).type(type).targetErn(targetErn).build());
+                SubscribeRequest.builder().sourceErn(sourceErn)
+                        .type(type == null ? null : type.toUpperCase(Locale.ROOT)).targetErn(targetErn)
+                        .filter(filter).build());
         HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "ens", "subscribe",
                 requestHeaders("subscribe", body));
 
@@ -1193,6 +1232,113 @@ public final class EuclidEns implements TokenRefreshable, SigningSchemeSelectabl
         }
 
         return extractListSubscriptionsResponse(response.body());
+    }
+
+    /**
+     * Switches one subscription's delivery off, and on again, without deleting it. The topic and its
+     * other subscriptions carry on as before.
+     * <p>
+     * Messages published while a subscription is INACTIVE are not held for it and are not delivered
+     * when it becomes ACTIVE again; {@link #resendMessages(String)} replays them, to every active
+     * subscription of the topic. To hold messages instead, for all subscribers, use
+     * {@link #stopTopic(String)}. Subscribing again does not change the status.
+     *
+     * @param ern    the subscription's ERN, as {@link #listSubscriptions(String)} shows it
+     * @param status "ACTIVE" to deliver, "INACTIVE" to stop delivering; any case
+     * @return the subscription as it is now
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @throws EuclidServiceException with status 400 for any other status, 404 if there is no such
+     * subscription
+     */
+    public Subscription setSubscriptionStatus(String ern, String status) throws IOException, InterruptedException {
+        String body = OBJECT_MAPPER.writeValueAsString(
+                SetSubscriptionStatusRequest.builder().ern(ern).status(status).build());
+        HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "ens", "set-subscription-status",
+                requestHeaders("set-subscription-status", body));
+
+        if (response.statusCode() / 100 != 2) {
+            throw new EuclidServiceException("ens", "set-subscription-status", response.statusCode(), response.body());
+        }
+
+        return toSubscription(OBJECT_MAPPER.readTree(response.body()));
+    }
+
+    /**
+     * Delivers only the messages whose attributes match to one subscription, replacing the filter
+     * there was.
+     * <p>
+     * The filter maps attribute names to regular expressions, for example
+     * {@code {"source": "shop|web", "region": "eu-.*"}}. Every attribute named has to be on the
+     * message, and its whole value has to match: {@code "shop"} does not match {@code "workshop"},
+     * {@code ".*shop"} does. Matching is case-sensitive unless the pattern starts with {@code (?i)}.
+     * A message that does not match is not held for the subscription. Bucket notifications carry no
+     * attributes, so they never match a filter.
+     *
+     * @param ern    the subscription's ERN, as {@link #listSubscriptions(String)} shows it
+     * @param filter attribute name to regular expression; {@code null} or empty removes the filter
+     * @return the subscription as it is now
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @throws EuclidServiceException with status 400 for a pattern that does not compile, 404 if there
+     * is no such subscription
+     */
+    public Subscription setSubscriptionFilter(String ern, Map<String, String> filter)
+            throws IOException, InterruptedException {
+        String body = OBJECT_MAPPER.writeValueAsString(
+                SetSubscriptionFilterRequest.builder().ern(ern).filter(filter).build());
+        HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "ens", "set-subscription-filter",
+                requestHeaders("set-subscription-filter", body));
+
+        if (response.statusCode() / 100 != 2) {
+            throw new EuclidServiceException("ens", "set-subscription-filter", response.statusCode(), response.body());
+        }
+
+        return toSubscription(OBJECT_MAPPER.readTree(response.body()));
+    }
+
+    /**
+     * Lists every email a topic's EMAIL subscriptions have not sent yet, or gave up on, up to 100.
+     *
+     * @param topicErn the ERN of the topic
+     * @return the emails, newest first
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @see #listEmails(String, String, long)
+     */
+    public ListEmailsResponse listEmails(String topicErn) throws IOException, InterruptedException {
+        return listEmails(topicErn, null, 100);
+    }
+
+    /**
+     * Lists the emails a topic's EMAIL subscriptions still have to send, or gave up on.
+     * <p>
+     * A sent email is deleted, so an empty list means everything went out. PENDING emails wait for
+     * their next attempt ({@code nextAttemptAt}), after the mail server refused them for now or could
+     * not be reached; SENDING ones are being sent; FAILED ones were refused for good or ran out of
+     * attempts, and are kept until {@code expireAt} with the reason in {@code lastError}. The bodies
+     * are left out - they are the topic's messages, which {@link #listMessages(String)} shows.
+     *
+     * @param topicErn the ERN of the topic
+     * @param status   "PENDING", "SENDING" or "FAILED"; {@code null} or empty for all of them
+     * @param limit    the most emails to list, newest first; the server clamps it to 1..1000
+     * @return the emails, newest first
+     * @throws IOException if an I/O error occurs during the operation
+     * @throws InterruptedException if the operation is interrupted
+     * @throws EuclidServiceException with status 400 for any other status, 404 if there is no such topic
+     */
+    public ListEmailsResponse listEmails(String topicErn, String status, long limit)
+            throws IOException, InterruptedException {
+        String body = OBJECT_MAPPER.writeValueAsString(
+                ListEmailsRequest.builder().topicErn(topicErn).status(status).limit(limit).build());
+        HttpResponse<String> response = httpClient.post(baseUrl + "/", body, "ens", "list-emails",
+                requestHeaders("list-emails", body));
+
+        if (response.statusCode() / 100 != 2) {
+            throw new EuclidServiceException("ens", "list-emails", response.statusCode(), response.body());
+        }
+
+        return extractListEmailsResponse(response.body());
     }
 
     private static CreateTopicResponse extractCreateTopicResponse(String responseBody) throws IOException {
@@ -1277,7 +1423,8 @@ public final class EuclidEns implements TokenRefreshable, SigningSchemeSelectabl
     private static SubscribeResponse extractSubscribeResponse(String responseBody) throws IOException {
         JsonNode root = OBJECT_MAPPER.readTree(responseBody);
         return SubscribeResponse.builder().ern(textOrNull(root, "ern")).sourceErn(textOrNull(root, "sourceErn"))
-                .type(textOrNull(root, "type")).targetErn(textOrNull(root, "targetErn")).build();
+                .type(textOrNull(root, "type")).targetErn(textOrNull(root, "targetErn"))
+                .status(textOrNull(root, "status")).filter(toStringMap(root.get("filter"))).build();
     }
 
     private static ListSubscriptionsResponse extractListSubscriptionsResponse(String responseBody) throws IOException {
@@ -1290,16 +1437,52 @@ public final class EuclidEns implements TokenRefreshable, SigningSchemeSelectabl
         List<Subscription> subscriptions = new ArrayList<>();
         if (subscriptionsNode != null && subscriptionsNode.isArray()) {
             for (JsonNode subscriptionNode : subscriptionsNode) {
-                subscriptions.add(new Subscription(
-                        textOrNull(subscriptionNode, "ern"),
-                        textOrNull(subscriptionNode, "sourceErn"),
-                        textOrNull(subscriptionNode, "type"),
-                        textOrNull(subscriptionNode, "targetErn"),
-                        textOrNull(subscriptionNode, "created"),
-                        textOrNull(subscriptionNode, "modified")));
+                subscriptions.add(toSubscription(subscriptionNode));
             }
         }
         return subscriptions;
+    }
+
+    /**
+     * Builds a {@link Subscription} from the JSON the server describes one with - a listing's entries
+     * and the answers of set-subscription-status and set-subscription-filter alike.
+     *
+     * @param subscriptionNode the subscription's JSON
+     * @return the subscription
+     */
+    private static Subscription toSubscription(JsonNode subscriptionNode) {
+        return new Subscription(
+                textOrNull(subscriptionNode, "ern"),
+                textOrNull(subscriptionNode, "sourceErn"),
+                textOrNull(subscriptionNode, "type"),
+                textOrNull(subscriptionNode, "targetErn"),
+                textOrNull(subscriptionNode, "status"),
+                toStringMap(subscriptionNode.get("filter")),
+                textOrNull(subscriptionNode, "created"),
+                textOrNull(subscriptionNode, "modified"));
+    }
+
+    private static ListEmailsResponse extractListEmailsResponse(String responseBody) throws IOException {
+        JsonNode root = OBJECT_MAPPER.readTree(responseBody);
+        List<Email> emails = new ArrayList<>();
+        JsonNode emailsNode = root.get("emails");
+        if (emailsNode != null && emailsNode.isArray()) {
+            for (JsonNode emailNode : emailsNode) {
+                emails.add(new Email(
+                        textOrNull(emailNode, "emailId"),
+                        textOrNull(emailNode, "messageId"),
+                        textOrNull(emailNode, "subscriptionErn"),
+                        textOrNull(emailNode, "recipient"),
+                        textOrNull(emailNode, "subject"),
+                        textOrNull(emailNode, "status"),
+                        emailNode.path("attempts").asLong(0),
+                        textOrNull(emailNode, "lastError"),
+                        textOrNull(emailNode, "created"),
+                        textOrNull(emailNode, "nextAttemptAt"),
+                        textOrNull(emailNode, "expireAt")));
+            }
+        }
+        return ListEmailsResponse.builder().emails(emails).total(root.path("total").asLong(emails.size())).build();
     }
 
     /**
